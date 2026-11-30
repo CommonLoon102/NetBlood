@@ -148,6 +148,7 @@ void netBroadcastNewGame(void);
 // Authoritative protocol lifecycle; offline FIFO/demo behavior is unchanged.
 extern int gNetPacketCopies;
 extern int gNetSnapshotRate;
+void netRegisterFakeLagCommands();
 bool netIsLive();
 bool netIsServer();
 bool netIsClient();

@@ -592,6 +592,7 @@ extern "C" {
         ENET_HOST_DEFAULT_MTU                  = 1400,
         ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE  = 32 * 1024 * 1024,
         ENET_HOST_DEFAULT_MAXIMUM_WAITING_DATA = 32 * 1024 * 1024,
+        ENET_HOST_SIMULATED_LAG_MAX            = 999,
 
         ENET_PEER_DEFAULT_ROUND_TRIP_TIME      = 500,
         ENET_PEER_DEFAULT_PACKET_THROTTLE      = 32,
@@ -739,6 +740,12 @@ extern "C" {
         void (ENET_CALLBACK *destroy)(void *);
     } ENetTransport;
 
+    typedef struct _ENetSimulatedDatagramQueue {
+        ENetList packets;
+        size_t packetCount;
+        size_t dataLength;
+    } ENetSimulatedDatagramQueue;
+
     /** An ENet host for communicating with peers.
      *
      * No fields should be modified unless otherwise stated.
@@ -757,6 +764,11 @@ extern "C" {
     typedef struct _ENetHost {
         ENetSocket            socket;
         ENetTransport         transport;         /**< custom datagram backend; read-only, zeroed for native hosts */
+        ENetSimulatedDatagramQueue simulatedIncoming;
+        ENetSimulatedDatagramQueue simulatedOutgoing;
+        enet_uint32           simulatedLag;
+        enet_uint32           simulatedJitter;
+        enet_uint32           simulatedRandomSeed;
         ENetAddress           address;           /**< Internet address of the host */
         enet_uint32           incomingBandwidth; /**< downstream bandwidth of the host */
         enet_uint32           outgoingBandwidth; /**< upstream bandwidth of the host */
@@ -979,6 +991,10 @@ extern "C" {
     ENET_API int        enet_host_send_raw(ENetHost *, ENetAddress *, enet_uint8 *, size_t);
     ENET_API int        enet_host_send_raw_ex(ENetHost *host, ENetAddress* address, enet_uint8* data, size_t skipBytes, size_t bytesToSend);
     ENET_API void       enet_host_set_intercept(ENetHost *, const ENetInterceptCallback);
+    /** Adds lag with a uniformly sampled offset of up to jitter milliseconds in either direction.
+     * Zero lag disables simulation and makes queued datagrams eligible for immediate delivery.
+     */
+    ENET_API void       enet_host_set_simulated_lag(ENetHost *, enet_uint32 lag, enet_uint32 jitter);
     ENET_API void       enet_host_flush(ENetHost *);
     ENET_API void       enet_host_broadcast(ENetHost *, enet_uint8, ENetPacket *);
     ENET_API void       enet_host_compress(ENetHost *, const ENetCompressor *);
@@ -1238,22 +1254,197 @@ extern "C" {
 
     static ENetCallbacks callbacks = { malloc, free, abort };
 
-    static int enet_host_socket_send(ENetHost *host, ENetAddress *address, ENetBuffer *buffers, size_t bufferCount) {
+    enum {
+        ENET_SIMULATED_DATAGRAM_LIMIT = 8192,
+        ENET_SIMULATED_DATA_LIMIT = ENET_HOST_DEFAULT_MAXIMUM_WAITING_DATA,
+        ENET_SIMULATED_RECEIVE_DEFERRED = -3,
+        ENET_SIMULATED_RANDOM_MULTIPLIER = 1664525,
+        ENET_SIMULATED_RANDOM_INCREMENT = 1013904223,
+        ENET_SIMULATED_RANDOM_BITS = 32
+    };
+
+    typedef struct _ENetSimulatedDatagram {
+        ENetListNode node;
+        ENetAddress address;
+        enet_uint32 deadline;
+        size_t dataLength;
+        enet_uint8 hasAddress;
+    } ENetSimulatedDatagram;
+
+    static enet_uint32 enet_host_simulated_delay(ENetHost *host) {
+        const enet_uint32 lag = host->simulatedLag, jitter = host->simulatedJitter;
+        if (jitter == 0)
+            return lag;
+
+        const enet_uint32 minimum = lag > jitter ? lag - jitter : 0;
+        const enet_uint32 range = lag + jitter - minimum + 1;
+        host->simulatedRandomSeed = host->simulatedRandomSeed * ENET_SIMULATED_RANDOM_MULTIPLIER + ENET_SIMULATED_RANDOM_INCREMENT;
+        return minimum + (enet_uint32) (((enet_uint64) host->simulatedRandomSeed * range) >> ENET_SIMULATED_RANDOM_BITS);
+    }
+
+    static int32_t enet_simulated_datagram_enqueue(ENetSimulatedDatagramQueue *queue, ENetAddress *address,
+                                                  const ENetBuffer *buffers, size_t bufferCount, enet_uint32 deadline) {
+        if (queue->packetCount >= ENET_SIMULATED_DATAGRAM_LIMIT)
+            return 0;
+
+        const size_t available = ENET_SIMULATED_DATA_LIMIT - queue->dataLength;
+        size_t length = 0;
+        for (size_t i = 0; i < bufferCount; ++i) {
+            if (buffers[i].dataLength > available - length)
+                return 0;
+            length += buffers[i].dataLength;
+        }
+
+        ENetSimulatedDatagram *packet = (ENetSimulatedDatagram *) enet_malloc(sizeof(*packet) + length);
+        if (packet == NULL)
+            return 0;
+
+        packet->hasAddress = address != NULL;
+        if (address != NULL)
+            packet->address = *address;
+        packet->deadline = deadline;
+        packet->dataLength = length;
+
+        enet_uint8 *data = (enet_uint8 *) (packet + 1);
+        for (size_t i = 0; i < bufferCount; ++i) {
+            if (buffers[i].dataLength != 0) {
+                memcpy(data, buffers[i].data, buffers[i].dataLength);
+                data += buffers[i].dataLength;
+            }
+        }
+
+        // Append equal deadlines in arrival order. Fixed lag uses the tail.
+        ENetListIterator previous = enet_list_previous(enet_list_end(&queue->packets));
+        while (previous != enet_list_end(&queue->packets) &&
+               ENET_TIME_LESS(deadline, ((ENetSimulatedDatagram *) previous)->deadline))
+            previous = enet_list_previous(previous);
+        enet_list_insert(enet_list_next(previous), packet);
+        ++queue->packetCount;
+        queue->dataLength += length;
+        return (int32_t) length;
+    }
+
+    static ENetSimulatedDatagram * enet_simulated_datagram_front(ENetSimulatedDatagramQueue *queue) {
+        return enet_list_empty(&queue->packets) ? NULL : (ENetSimulatedDatagram *) enet_list_front(&queue->packets);
+    }
+
+    static void enet_simulated_datagram_remove(ENetSimulatedDatagramQueue *queue, ENetSimulatedDatagram *packet) {
+        enet_list_remove(&packet->node);
+        --queue->packetCount;
+        queue->dataLength -= packet->dataLength;
+        enet_free(packet);
+    }
+
+    static void enet_simulated_datagram_clear(ENetSimulatedDatagramQueue *queue) {
+        while (!enet_list_empty(&queue->packets))
+            enet_simulated_datagram_remove(queue, enet_simulated_datagram_front(queue));
+    }
+
+    static int32_t enet_host_socket_send_immediate(ENetHost *host, ENetAddress *address, ENetBuffer *buffers, size_t bufferCount) {
         if (host->transport.send != NULL)
             return host->transport.send(host->transport.context, address, buffers, bufferCount);
         return enet_socket_send(host->socket, address, buffers, bufferCount);
     }
 
-    static int enet_host_socket_receive(ENetHost *host, ENetAddress *address, ENetBuffer *buffers, size_t bufferCount) {
-        if (host->transport.receive != NULL)
-            return host->transport.receive(host->transport.context, address, buffers, bufferCount);
-        return enet_socket_receive(host->socket, address, buffers, bufferCount);
+    static int32_t enet_host_socket_send(ENetHost *host, ENetAddress *address, ENetBuffer *buffers, size_t bufferCount) {
+        if (host->simulatedLag != 0) {
+            const enet_uint32 delay = enet_host_simulated_delay(host);
+            if (delay != 0) {
+                return enet_simulated_datagram_enqueue(&host->simulatedOutgoing, address, buffers, bufferCount,
+                                                       enet_time_get() + delay);
+            }
+        }
+        return enet_host_socket_send_immediate(host, address, buffers, bufferCount);
     }
 
-    static int enet_host_socket_wait(ENetHost *host, enet_uint32 *condition, enet_uint64 timeout) {
+    static int32_t enet_host_flush_simulated_outgoing(ENetHost *host) {
+        ENetSimulatedDatagramQueue *queue = &host->simulatedOutgoing;
+        ENetSimulatedDatagram *packet;
+        while ((packet = enet_simulated_datagram_front(queue)) != NULL &&
+               (host->simulatedLag == 0 || ENET_TIME_GREATER_EQUAL(host->serviceTime, packet->deadline))) {
+            ENetBuffer buffer;
+            buffer.data = packet + 1;
+            buffer.dataLength = packet->dataLength;
+            const int32_t result = enet_host_socket_send_immediate(host, packet->hasAddress ? &packet->address : NULL, &buffer, 1);
+            enet_simulated_datagram_remove(queue, packet);
+            if (result < 0)
+                return result;
+        }
+        return 0;
+    }
+
+    static int32_t enet_host_socket_receive_immediate(ENetHost *host, ENetAddress *address, ENetBuffer *buffer) {
+        if (host->transport.receive != NULL)
+            return host->transport.receive(host->transport.context, address, buffer, 1);
+        return enet_socket_receive(host->socket, address, buffer, 1);
+    }
+
+    static int32_t enet_host_socket_receive(ENetHost *host, ENetAddress *address, ENetBuffer *buffer) {
+        ENetSimulatedDatagramQueue *queue = &host->simulatedIncoming;
+        ENetSimulatedDatagram *packet = enet_simulated_datagram_front(queue);
+        if (packet != NULL && (host->simulatedLag == 0 || ENET_TIME_GREATER_EQUAL(enet_time_get(), packet->deadline))) {
+            const size_t length = packet->dataLength;
+            const enet_uint8 fits = length <= buffer->dataLength;
+            if (fits) {
+                *address = packet->address;
+                memcpy(buffer->data, packet + 1, length);
+            }
+            enet_simulated_datagram_remove(queue, packet);
+            return fits ? (int32_t) length : -2;
+        }
+
+        const int32_t length = enet_host_socket_receive_immediate(host, address, buffer);
+        if (length > 0 && host->simulatedLag != 0) {
+            const enet_uint32 delay = enet_host_simulated_delay(host);
+            if (delay != 0) {
+                buffer->dataLength = length;
+                enet_simulated_datagram_enqueue(queue, address, buffer, 1, enet_time_get() + delay);
+                return ENET_SIMULATED_RECEIVE_DEFERRED;
+            }
+        }
+        return length;
+    }
+
+    static enet_uint64 enet_simulated_datagram_wait(ENetHost *host, ENetSimulatedDatagramQueue *queue, enet_uint32 now) {
+        const ENetSimulatedDatagram *packet = enet_simulated_datagram_front(queue);
+        if (packet == NULL)
+            return UINT64_MAX;
+        if (host->simulatedLag == 0 || ENET_TIME_GREATER_EQUAL(now, packet->deadline))
+            return 0;
+        return ENET_TIME_DIFFERENCE(packet->deadline, now);
+    }
+
+    static enet_uint64 enet_host_simulated_wait(ENetHost *host, enet_uint32 now) {
+        const enet_uint64 incoming = enet_simulated_datagram_wait(host, &host->simulatedIncoming, now);
+        const enet_uint64 outgoing = enet_simulated_datagram_wait(host, &host->simulatedOutgoing, now);
+        return ENET_MIN(incoming, outgoing);
+    }
+
+    static int32_t enet_host_has_simulated_datagrams(const ENetHost *host) {
+        return host->simulatedIncoming.packetCount != 0 || host->simulatedOutgoing.packetCount != 0;
+    }
+
+    static int32_t enet_host_socket_wait(ENetHost *host, enet_uint32 *condition, enet_uint64 timeout) {
+        enet_uint64 simulatedWait = UINT64_MAX;
+        if (enet_host_has_simulated_datagrams(host)) {
+            simulatedWait = enet_host_simulated_wait(host, enet_time_get());
+            if (simulatedWait == 0) {
+                *condition = ENET_SOCKET_WAIT_RECEIVE;
+                return 0;
+            }
+        }
+
+        const enet_uint64 wait = ENET_MIN(timeout, simulatedWait);
+        int32_t result;
         if (host->transport.wait != NULL)
-            return host->transport.wait(host->transport.context, condition, timeout);
-        return enet_socket_wait(host->socket, condition, timeout);
+            result = host->transport.wait(host->transport.context, condition, wait);
+        else
+            result = enet_socket_wait(host->socket, condition, wait);
+        // Wake host service to deliver either queue, even without socket input.
+        if (result == 0 && *condition == ENET_SOCKET_WAIT_NONE && simulatedWait <= timeout &&
+            enet_host_simulated_wait(host, enet_time_get()) == 0)
+            *condition = ENET_SOCKET_WAIT_RECEIVE;
+        return result;
     }
 
     int enet_initialize_with_callbacks(ENetVersion version, const ENetCallbacks *inits) {
@@ -2686,6 +2877,7 @@ extern "C" {
 
     static int enet_protocol_receive_incoming_commands(ENetHost *host, ENetEvent *event) {
         int packets;
+        const enet_uint8 simulating = host->simulatedLag != 0 || host->simulatedIncoming.packetCount != 0;
 
         for (packets = 0; packets < 256; ++packets) {
             int receivedLength;
@@ -2695,9 +2887,9 @@ extern "C" {
             // buffer.dataLength = sizeof (host->packetData[0]);
             buffer.dataLength = host->mtu;
 
-            receivedLength    = enet_host_socket_receive(host, &host->receivedAddress, &buffer, 1);
+            receivedLength    = enet_host_socket_receive(host, &host->receivedAddress, &buffer);
 
-            if (receivedLength == -2)
+            if (receivedLength == -2 || receivedLength == ENET_SIMULATED_RECEIVE_DEFERRED)
                 continue;
 
             if (receivedLength < 0) {
@@ -2743,7 +2935,8 @@ extern "C" {
             }
         }
 
-        return -1;
+        // A busy socket can fill the capture budget before the first delayed delivery.
+        return simulating ? 0 : -1;
     } /* enet_protocol_receive_incoming_commands */
 
     static void enet_protocol_send_acknowledgements(ENetHost *host, ENetPeer *peer) {
@@ -3059,6 +3252,10 @@ extern "C" {
         ENetPeer *currentPeer;
         int sentLength;
         size_t shouldCompress = 0;
+
+        if (host->simulatedOutgoing.packetCount != 0 && enet_host_flush_simulated_outgoing(host) < 0)
+            return -1;
+
         host->continueSending = 1;
 
         while (host->continueSending)
@@ -3370,7 +3567,8 @@ extern "C" {
                 if (enet_host_socket_wait(host, &waitCondition, ENET_TIME_DIFFERENCE(timeout, host->serviceTime)) != 0) {
                     return -1;
                 }
-            } while (waitCondition & ENET_SOCKET_WAIT_INTERRUPT);
+            } while ((waitCondition & ENET_SOCKET_WAIT_INTERRUPT) ||
+                     (waitCondition == ENET_SOCKET_WAIT_NONE && enet_host_has_simulated_datagrams(host)));
 
             host->serviceTime = enet_time_get();
         } while (waitCondition & ENET_SOCKET_WAIT_RECEIVE);
@@ -4492,6 +4690,7 @@ extern "C" {
         host->randomSeed                    = (enet_uint32) (size_t) host;
         host->randomSeed                    += enet_host_random_seed();
         host->randomSeed                    = (host->randomSeed << 16) | (host->randomSeed >> 16);
+        host->simulatedRandomSeed           = host->randomSeed;
         host->channelLimit                  = channelLimit;
         host->incomingBandwidth             = incomingBandwidth;
         host->outgoingBandwidth             = outgoingBandwidth;
@@ -4523,6 +4722,8 @@ extern "C" {
         host->intercept                     = NULL;
 
         enet_list_clear(&host->dispatchQueue);
+        enet_list_clear(&host->simulatedIncoming.packets);
+        enet_list_clear(&host->simulatedOutgoing.packets);
 
         for (currentPeer = host->peers; currentPeer < &host->peers[host->peerCount]; ++currentPeer) {
             currentPeer->host = host;
@@ -4552,6 +4753,9 @@ extern "C" {
         if (host == NULL) {
             return;
         }
+
+        enet_simulated_datagram_clear(&host->simulatedIncoming);
+        enet_simulated_datagram_clear(&host->simulatedOutgoing);
 
         if (host->transport.send != NULL) {
             if (host->transport.destroy != NULL)
@@ -4684,7 +4888,7 @@ extern "C" {
      *  @param address destination address
      *  @param data data pointer
      *  @param dataLength length of data to send
-     *  @retval >=0 bytes sent
+     *  @retval >=0 bytes accepted for sending
      *  @retval <0 error
      *  @sa enet_socket_send
      */
@@ -4702,7 +4906,7 @@ extern "C" {
      *  @param data data pointer
      *  @param skipBytes number of bytes to skip from start of data
      *  @param bytesToSend number of bytes to send
-     *  @retval >=0 bytes sent
+     *  @retval >=0 bytes accepted for sending
      *  @retval <0 error
      *  @sa enet_socket_send
      */
@@ -4719,6 +4923,12 @@ extern "C" {
      */
     void enet_host_set_intercept(ENetHost *host, const ENetInterceptCallback callback) {
         host->intercept = callback;
+    }
+
+    void enet_host_set_simulated_lag(ENetHost *host, enet_uint32 lag, enet_uint32 jitter) {
+        const enet_uint32 maximum = ENET_HOST_SIMULATED_LAG_MAX;
+        host->simulatedLag = ENET_MIN(lag, maximum);
+        host->simulatedJitter = ENET_MIN(jitter, maximum);
     }
 
     /** Sets the packet compressor the host should use to compress and decompress packets.

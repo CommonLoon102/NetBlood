@@ -12,6 +12,11 @@ cat > "$build_dir/enet.cpp" <<'EOF'
 #define UNREFERENCED_PARAMETER(value) ((void)(value))
 #define ENET_IMPLEMENTATION
 #include "enet.h"
+
+enet_uint32 sampleSimulatedDelay(ENetHost* host)
+{
+    return enet_host_simulated_delay(host);
+}
 EOF
 for family in dual-stack ipv4-only; do
     family_flags=

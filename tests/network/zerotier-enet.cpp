@@ -11,6 +11,8 @@
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
+enet_uint32 sampleSimulatedDelay(ENetHost* host);
+
 namespace {
 using Bytes = std::vector<enet_uint8>;
 struct Datagram { ENetAddress source; Bytes bytes; };
@@ -229,6 +231,104 @@ void customSession(bool loss)
         loss ? 3 : 1, int(loss));
 }
 
+void checkJitterRange(ENetHost* host, enet_uint32 lag, enet_uint32 jitter,
+                      enet_uint32 minimum, enet_uint32 maximum)
+{
+    constexpr enet_uint32 samples = 32768;
+    constexpr enet_uint32 seed = 1;
+    enet_host_set_simulated_lag(host, lag, jitter);
+    host->simulatedRandomSeed = seed;
+    enet_uint32 lowest = maximum, highest = minimum;
+    for (enet_uint32 i = 0; i < samples; ++i)
+    {
+        const enet_uint32 delay = sampleSimulatedDelay(host);
+        lowest = std::min(lowest, delay);
+        highest = std::max(highest, delay);
+    }
+    CHECK(lowest == minimum && highest == maximum);
+}
+
+void simulatedLag()
+{
+    constexpr enet_uint32 lag = 70;
+    constexpr enet_uint32 jitter = 5;
+    constexpr enet_uint32 blockingTimeout = lag + lag;
+    constexpr auto deliveryTimeout = std::chrono::seconds(2);
+    constexpr auto pollInterval = std::chrono::milliseconds(1);
+    constexpr enet_uint8 payload = 42;
+    constexpr enet_uint8 changedPayload = 77;
+
+    Endpoint local, remote;
+    local.address = address(0);
+    local.destination = &remote;
+    remote.address = address(1);
+    ENetTransport callbacks = transport(local);
+    ENetHost* host = enet_host_create_with_transport(&local.address, 1, 1, 0, 0, &callbacks);
+    CHECK(host);
+    checkJitterRange(host, lag, jitter, lag - jitter, lag + jitter);
+    checkJitterRange(host, jitter, lag, 0, jitter + lag);
+    constexpr enet_uint32 maximum = ENET_HOST_SIMULATED_LAG_MAX;
+    checkJitterRange(host, maximum, maximum, 0, maximum + maximum);
+    enet_host_set_simulated_lag(host, lag, jitter);
+
+    enet_uint8 byte = payload;
+    const enet_uint32 outgoingStart = enet_time_get();
+    CHECK(enet_host_send_raw(host, &remote.address, &byte, sizeof(byte)) == sizeof(byte));
+    CHECK(local.wire.empty());
+    byte = changedPayload;
+
+    const enet_uint32 incomingStart = enet_time_get();
+    local.incoming.push_back({ remote.address, Bytes{ payload } });
+    ENetEvent event;
+    const auto deadline = std::chrono::steady_clock::now() + deliveryTimeout;
+    bool sent = false, received = false;
+    while ((!sent || !received) && std::chrono::steady_clock::now() < deadline)
+    {
+        CHECK(enet_host_service(host, &event, 0) == 0);
+        const enet_uint32 now = enet_time_get();
+        if (!sent && !local.wire.empty())
+        {
+            CHECK(ENET_TIME_DIFFERENCE(now, outgoingStart) >= lag - jitter);
+            CHECK(local.wire.front() == Bytes{ payload });
+            sent = true;
+        }
+        if (!received && host->totalReceivedPackets)
+        {
+            CHECK(ENET_TIME_DIFFERENCE(now, incomingStart) >= lag - jitter);
+            CHECK(host->receivedDataLength == sizeof(payload) && host->receivedData[0] == payload);
+            received = true;
+        }
+        std::this_thread::sleep_for(pollInterval);
+    }
+    CHECK(sent && received);
+
+    enet_host_set_simulated_lag(host, maximum, 0);
+    CHECK(enet_host_send_raw(host, &remote.address, &byte, sizeof(byte)) == sizeof(byte));
+    local.incoming.push_back({ remote.address, Bytes{ changedPayload } });
+    CHECK(enet_host_service(host, &event, 0) == 0);
+    CHECK(local.wire.size() == 1 && host->totalReceivedPackets == 1);
+
+    enet_host_set_simulated_lag(host, 0, maximum);
+    CHECK(enet_host_service(host, &event, 0) == 0);
+    CHECK(local.wire.size() == 2 && local.wire.back() == Bytes{ changedPayload });
+    CHECK(host->totalReceivedPackets == 2 && host->receivedData[0] == changedPayload);
+
+    CHECK(enet_host_send_raw(host, &remote.address, &byte, sizeof(byte)) == sizeof(byte));
+    CHECK(local.wire.size() == 3);
+    local.incoming.push_back({ remote.address, Bytes{ changedPayload } });
+    CHECK(enet_host_service(host, &event, 0) == 0);
+    CHECK(host->totalReceivedPackets == 3);
+
+    enet_host_set_simulated_lag(host, lag, jitter);
+    CHECK(enet_host_send_raw(host, &remote.address, &byte, sizeof(byte)) == sizeof(byte));
+    local.incoming.push_back({ remote.address, Bytes{ changedPayload } });
+    CHECK(enet_host_service(host, &event, blockingTimeout) == 0);
+    CHECK(local.wire.size() == 4 && host->totalReceivedPackets == 4);
+    enet_host_destroy(host);
+    CHECK(local.closed == 1);
+    std::puts("PASS: custom transport send and receive lag, jitter range, delayed payload ownership, queue release and zero lag bypass");
+}
+
 unsigned allocationCall = 0, failAllocation = 0, allocations = 0, memoryWarnings = 0;
 void* ENET_CALLBACK allocate(size_t bytes)
 {
@@ -295,6 +395,7 @@ void failures()
 
 void nativeSession()
 {
+    constexpr enet_uint32 lag = 25;
     ENetAddress address = {};
     char loopback[] = "127.0.0.1";
     CHECK(enet_address_set_host(&address, loopback) == 0);
@@ -302,6 +403,8 @@ void nativeSession()
     ENetHost* client = enet_host_create_with_transport(nullptr, 1, 1, 0, 0, nullptr);
     CHECK(server && client && server->socket != ENET_SOCKET_NULL && client->socket != ENET_SOCKET_NULL);
     CHECK(!server->transport.send && !client->transport.send);
+    enet_host_set_simulated_lag(client, lag, 0);
+    const enet_uint32 connectTime = enet_time_get();
     CHECK(enet_host_connect(client, &server->address, 1, 0));
     bool connected[2] = {};
     ENetHost* hosts[] = { server, client };
@@ -313,12 +416,18 @@ void nativeSession()
             ENetEvent event;
             int status = enet_host_service(hosts[i], &event, 1);
             CHECK(status >= 0);
-            if (status > 0) { CHECK(event.type == ENET_EVENT_TYPE_CONNECT); connected[i] = true; }
+            if (status > 0)
+            {
+                CHECK(event.type == ENET_EVENT_TYPE_CONNECT);
+                if (hosts[i] == client)
+                    CHECK(ENET_TIME_DIFFERENCE(enet_time_get(), connectTime) >= lag + lag);
+                connected[i] = true;
+            }
         }
     }
     CHECK(connected[0] && connected[1]);
     enet_host_destroy(client); enet_host_destroy(server);
-    std::puts("PASS: native socket constructor and NULL transport retain UDP behavior");
+    std::puts("PASS: native socket constructor and NULL transport retain UDP behavior with simulated lag");
 }
 }
 
@@ -326,6 +435,7 @@ int main()
 {
     CHECK(enet_initialize() == 0);
     customSession(false); customSession(true);
+    simulatedLag();
     failures(); nativeSession();
     enet_deinitialize();
 }

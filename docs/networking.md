@@ -372,11 +372,20 @@ game uses its usual in-game console. Settings can also be placed in
 | `net_packetcopies 3` | Total identical UDP copies per transmission; range 1–8, default 3. |
 | `net_snapshotrate 20` | Server snapshots per second; range 1–30, default 20. Simulation stays at 30 Hz. |
 | `net_lagometer 1` | Enable the network graph; `0` hides it. |
+| `net_fakelag 0` | Simulated delay in milliseconds per incoming and outgoing game datagram. |
+| `net_fakejitter 0` | Variation in milliseconds around the simulated delay. |
 | `net_disconnect` | Leave the current network session or packet playback. |
 | `changelevel 1 2` | Server changes to episode 1, level 2. |
 | `map E1M2` | Server loads the named map. |
 | `restartmap` | Server restarts the current map. |
 | `quit` | Exit; the dedicated server closes its session normally. |
+
+Both simulation settings range from 0 to 999 and apply to the local game
+process's Internet or ZeroTier connection. With `net_fakelag 70` and
+`net_fakejitter 5`, each datagram gets 65–75 ms of added delay. Applying
+`net_fakelag 25` on one endpoint adds about 50 ms to the round-trip ping.
+Set `net_fakelag 0` to turn delay off. The game starts with both settings at
+zero unless you set them in a startup script.
 
 `net_packetcopies` counts the original send: `3` means three datagrams in total,
 not one original plus three extra copies. Copies have the same ENet sequence,

@@ -29,6 +29,8 @@
 #include <cstring>
 #include <limits>
 #ifndef NETCODE_DISABLE
+#include "netfakelag.h"
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -559,6 +561,7 @@ void beginConnect() {
     g_netClient = activeZeroTier ? zerotier::createHost(nullptr, 1, 3, 0, 0)
                                 : enet_host_create(nullptr, 1, 3, 0, 0);
     if (!g_netClient) { fail("Could not create client UDP socket"); return; }
+    netfakelag::apply(g_netClient);
     g_netClient->packetCopies = packetCopies;
     g_netClient->maximumPacketSize = MaxPacketBytes;
     g_netClient->maximumWaitingData = 2 * MaxPacketBytes;
@@ -770,6 +773,7 @@ void startup() {
         g_netServer = activeZeroTier ? zerotier::createHost(&address, capacity + 1, 3, 0, 0)
                                    : enet_host_create(&address, capacity + 1, 3, 0, 0);
         if (!g_netServer) { G_GameExit("Could not create server UDP socket"); return; }
+        netfakelag::apply(g_netServer);
         g_netServer->packetCopies = packetCopies;
         g_netServer->maximumPacketSize = MaxPacketBytes;
         g_netServer->maximumWaitingData = 2 * MaxPacketBytes;
@@ -798,6 +802,8 @@ void disconnect(const std::string& reason) {
     cancelPasswordPrompt();
     presence::detachHost(); rules::shutdown(); content::shutdown(); netDemoStopRecording(); netDemoStopPlayback();
     if (host()) {
+        // The socket closes immediately after the final disconnect is sent.
+        enet_host_set_simulated_lag(host(), 0, 0);
         for (size_t p = 0; p < host()->peerCount; ++p) if (host()->peers[p].state == ENET_PEER_STATE_CONNECTED) enet_peer_disconnect_now(&host()->peers[p], 0);
         enet_host_destroy(host());
     }
@@ -1011,6 +1017,7 @@ void registerCommands() {
         {"net_zerotier_network", "Shared ZeroTier network ID (16 hexadecimal digits)", zeroTierNetwork, CVAR_STRING | CVAR_FUNCPTR, 0, sizeof(zeroTierNetwork)},
     };
     for (auto& var : vars) OSD_RegisterCvar(&var, !Bstrcmp(var.name, "net_zerotier_network") ? zeroTierSetting : osdcmd_cvar_set);
+    netfakelag::registerCommands(host);
     social::registerCommands(); audio::registerCommands(); rules::registerCommands(); presence::registerCommands();
 }
 bool earlyArguments(int& argc, const char* const*& argv, int& code) {

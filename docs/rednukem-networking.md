@@ -150,6 +150,12 @@ assigned an available **Duke00–Duke99** name.
 snapshot timing, round-trip latency, missing updates, and connection trouble.
 `net_socialstatus` prints scoreboard and voting information to the console.
 
+For multiplayer testing, `net_fakelag` adds delay in milliseconds to incoming
+and outgoing game datagrams on the local Internet or ZeroTier connection.
+`net_fakejitter` varies that delay when `net_fakelag` is above zero. Both
+settings default to 0 and accept values from 0 to 999. For example,
+`net_fakelag 70` and `net_fakejitter 5` add 65–75 ms per datagram.
+
 ## Maps and addons
 
 Host an addon using its normal resource selections. The server advertises the

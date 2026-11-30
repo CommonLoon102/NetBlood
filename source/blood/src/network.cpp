@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "pragmas.h"
 #ifndef NETCODE_DISABLE
 #include "enet.h"
+#include "netfakelag.h"
 #include "netstun_client.h"
 #include "zerotier.h"
 #endif
@@ -3081,6 +3082,14 @@ void netResetToSinglePlayer(void)
     UpdateNetworkMenus();
     gGameMenuMgr.Deactivate();
 }
+
+void netRegisterFakeLagCommands()
+{
+#ifndef NETCODE_DISABLE
+    netfakelag::registerCommands([]() { return host; });
+#endif
+}
+
 void netInitialize(bool bConsole)
 {
     netApplyStunOption();
@@ -3234,6 +3243,7 @@ void netInitialize(bool bConsole)
 #endif
         return;
     }
+    netfakelag::apply(host);
     host->checksum           = enet_crc32;
     host->maximumPacketSize  = netwire::MaxPayload + netwire::HeaderSize;
     host->maximumWaitingData = 32u * 1024u * 1024u;
@@ -3305,6 +3315,8 @@ void netDeinitialize(void)
 #ifndef NETCODE_DISABLE
     if (host)
     {
+        // The socket closes immediately after the final disconnect is sent.
+        enet_host_set_simulated_lag(host, 0, 0);
         for (size_t n = 0; n < host->peerCount; n++)
             if (host->peers[n].state != ENET_PEER_STATE_DISCONNECTED)
                 enet_peer_disconnect_now(&host->peers[n], 0);
