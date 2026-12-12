@@ -26,14 +26,15 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "osdcmds.h"
 #include "savegame.h"
 #include "demo.h"
+#include "demoplayer.h"
 #include "xxhash.h"
 #include "input.h"
 #include "menus.h"
 #include "cheats.h"
-#include "../../blood/src/netlag.h"
 #include "rnet.h"
 #include "rnet_rules.h"
 #include "rnet_uri.h"
+#include "screens.h"
 
 #include "in_android.h"
 #ifndef __ANDROID__
@@ -452,6 +453,8 @@ MAKE_MENU_TOP_ENTRYLINK( s_NewGame, MEF_MainMenu, MAIN_NEWGAME, MENU_EPISODE );
 #ifndef NETCODE_DISABLE
 MAKE_MENU_TOP_ENTRYLINK( "Multiplayer", MEF_MainMenu, MAIN_MULTIPLAYER, MENU_MULTIPLAYER );
 #endif
+static MenuLink_t MEO_MAIN_PLAYDEMO = { MENU_DEMOPLAYER, MA_None };
+static MenuEntry_t ME_MAIN_PLAYDEMO = MAKE_MENUENTRY( "Open Demo", &MF_Redfont, &MEF_MainMenu, &MEO_MAIN_PLAYDEMO, Link );
 //#ifdef EDUKE32_SIMPLE_MENU
 MAKE_MENU_TOP_ENTRYLINK( "Resume Game", MEF_MainMenu, MAIN_RESUMEGAME, MENU_CLOSE );
 //#endif
@@ -479,12 +482,33 @@ static MenuEntry_t *MEL_MAIN[] = {
 #ifndef NETCODE_DISABLE
     &ME_MAIN_MULTIPLAYER,
 #endif
+    &ME_MAIN_PLAYDEMO,
     &ME_MAIN_LOADGAME,
     &ME_MAIN_OPTIONS,
     &ME_MAIN_HELP,
 #ifndef EDUKE32_SIMPLE_MENU
     &ME_MAIN_CREDITS,
 #endif
+    &ME_MAIN_QUIT,
+};
+
+static MenuEntry_t *MEL_MAIN_DH[] = {
+    &ME_MAIN_DHHUNTING,
+    &ME_MAIN_DHTARGET,
+    &ME_MAIN_DHTROPHIES,
+    &ME_MAIN_OPTIONS,
+    &ME_MAIN_HELP,
+#ifndef EDUKE32_SIMPLE_MENU
+    &ME_MAIN_CREDITS,
+#endif
+    &ME_MAIN_QUIT,
+};
+
+static MenuEntry_t *MEL_MAIN_RT[] = {
+    &ME_MAIN_NEWGAME,
+    &ME_MAIN_PLAYDEMO,
+    &ME_MAIN_LOADGAME,
+    &ME_MAIN_OPTIONS,
     &ME_MAIN_QUIT,
 };
 
@@ -548,6 +572,11 @@ static int32_t MEOSV_GAMESETUP_AIM_AUTO_DN64[] = { 0, 1, 2, 4 };
 static MenuOptionSet_t MEOS_GAMESETUP_AIM_AUTO_DN64 = MAKE_MENUOPTIONSET( MEOSN_GAMESETUP_AIM_AUTO_DN64, MEOSV_GAMESETUP_AIM_AUTO_DN64, 0x2 );
 static MenuOption_t MEO_GAMESETUP_AIM_AUTO_DN64 = MAKE_MENUOPTION( &MF_Redfont, &MEOS_GAMESETUP_AIM_AUTO_DN64, &ud.config.AutoAim );
 static MenuEntry_t ME_GAMESETUP_AIM_AUTO_DN64 = MAKE_MENUENTRY( "Auto aim:", &MF_Redfont, &MEF_BigOptionsRt, &MEO_GAMESETUP_AIM_AUTO_DN64, Option );
+
+static char const *MEOSN_GAMESETUP_AIM_AUTO_NETWORK[] = { "Never", "Always", "Hitscan only", "Extra wide", "Use Server Setting" };
+static constexpr int32_t kAutoAimUseServerSetting = ARRAY_SSIZE(MEOSN_GAMESETUP_AIM_AUTO_NETWORK) - 1;
+static MenuOptionSet_t MEOS_GAMESETUP_AIM_AUTO_NETWORK = MAKE_MENUOPTIONSET( MEOSN_GAMESETUP_AIM_AUTO_NETWORK, nullptr, 0x2 );
+static MenuOption_t MEO_GAMESETUP_AIM_AUTO_NETWORK = MAKE_MENUOPTION( &MF_Bluefont, &MEOS_GAMESETUP_AIM_AUTO_NETWORK, nullptr );
 
 static char const *MEOSN_GAMESETUP_WEAPSWITCH_PICKUP[] = { "Never", "If new", "By rating", };
 static MenuOptionSet_t MEOS_GAMESETUP_WEAPSWITCH_PICKUP = MAKE_MENUOPTIONSET( MEOSN_GAMESETUP_WEAPSWITCH_PICKUP, NULL, 0x2 );
@@ -799,8 +828,8 @@ static MenuRangeInt32_t MEO_SCREENSETUP_TEXTSIZE = MAKE_MENURANGE( &ud.textscale
 static MenuEntry_t ME_SCREENSETUP_TEXTSIZE = MAKE_MENUENTRY( s_Scale, &MF_Redfont, &MEF_BigOptions_Apply, &MEO_SCREENSETUP_TEXTSIZE, RangeInt32 );
 static MenuOption_t MEO_SCREENSETUP_LEVELSTATS = MAKE_MENUOPTION(&MF_Redfont, &MEOS_OffOn, &ud.levelstats);
 static MenuEntry_t ME_SCREENSETUP_LEVELSTATS = MAKE_MENUENTRY( "Level stats:", &MF_Redfont, &MEF_BigOptionsRt, &MEO_SCREENSETUP_LEVELSTATS, Option );
-static MenuOption_t MEO_SCREENSETUP_LAGOMETER = MAKE_MENUOPTION(&MF_Redfont, &MEOS_OffOn, &gNetLagometer);
-static MenuEntry_t ME_SCREENSETUP_LAGOMETER = MAKE_MENUENTRY("Lagometer:", &MF_Redfont, &MEF_BigOptionsRt, &MEO_SCREENSETUP_LAGOMETER, Option);
+static MenuOption_t MEO_SCREENSETUP_KILLMESSAGES = MAKE_MENUOPTION(&MF_Redfont, &MEOS_OffOn, &hud_killmessages);
+static MenuEntry_t ME_SCREENSETUP_KILLMESSAGES = MAKE_MENUENTRY("Show kill messages:", &MF_Redfont, &MEF_BigOptionsRt, &MEO_SCREENSETUP_KILLMESSAGES, Option);
 
 
 static MenuOption_t MEO_SCREENSETUP_SHOWPICKUPMESSAGES = MAKE_MENUOPTION(&MF_Redfont, &MEOS_OffOn, &ud.fta_on);
@@ -1379,7 +1408,7 @@ static MenuEntry_t *MEL_SCREENSETUP[] = {
     &ME_SCREENSETUP_TEXTSIZE,
 
     &ME_SCREENSETUP_SHOWPICKUPMESSAGES,
-    &ME_SCREENSETUP_LAGOMETER,
+    &ME_SCREENSETUP_KILLMESSAGES,
 };
 
 // Save and load will be filled in before every viewing of the save/load screen.
@@ -1689,6 +1718,7 @@ static char const *MEOSN_NetListenWeapons[] = { "No Respawn", "Stay", "Respawn",
 static char const *MEOSN_NetListenItems[] = { "No Respawn", "Respawn", "Respawn Markers" };
 static char const *MEOSN_NetListenMonsters[] = { "Mode Default", "None", "Spawn", "Respawn" };
 static int32_t MEOSV_NetListenMonsters[] = { -1, 0, 1, 2 };
+static char const *MEOSN_NetListenAutoAim[] = { "Off", "On", "Hitscan Only" };
 
 static MenuOptionSet_t MEOS_NetListenModes = MAKE_MENUOPTIONSET( MEOSN_NetListenModes, NULL, 0 );
 static MenuOptionSet_t MEOS_NetListenEpisodes = MAKE_MENUOPTIONSET( MEOSN_NetListenEpisodes, MEOSV_NetListenEpisodes, 0 );
@@ -1696,6 +1726,7 @@ static MenuOptionSet_t MEOS_NetListenLevels[MAXVOLUMES];
 static MenuOptionSet_t MEOS_NetListenWeapons = MAKE_MENUOPTIONSET( MEOSN_NetListenWeapons, NULL, 0 );
 static MenuOptionSet_t MEOS_NetListenItems = MAKE_MENUOPTIONSET( MEOSN_NetListenItems, NULL, 0 );
 static MenuOptionSet_t MEOS_NetListenMonsters = MAKE_MENUOPTIONSET( MEOSN_NetListenMonsters, MEOSV_NetListenMonsters, 0 );
+static MenuOptionSet_t MEOS_NetListenAutoAim = MAKE_MENUOPTIONSET( MEOSN_NetListenAutoAim, NULL, 0 );
 
 #define MAKE_NETLISTEN_OPTION( Name, Label, Options, Value ) \
 static MenuOption_t MEO_NETLISTEN_ ## Name = MAKE_MENUOPTION( &MF_Bluefont, Options, &Value ); \
@@ -1710,7 +1741,7 @@ MAKE_NETLISTEN_OPTION( ITEMS, "Item Respawn", &MEOS_NetListenItems, MenuHostRule
 MAKE_NETLISTEN_OPTION( MONSTERS, "Monsters", &MEOS_NetListenMonsters, MenuHostRules.monsters );
 MAKE_NETLISTEN_OPTION( INVENTORY, "Inventory Respawn", &MEOS_OffOn, MenuHostRules.inventory );
 MAKE_NETLISTEN_OPTION( KEYS, "Keep Keys", &MEOS_OffOn, MenuHostRules.keys );
-MAKE_NETLISTEN_OPTION( AUTOAIM, "Auto Aim", &MEOS_OffOn, MenuHostRules.autoAim );
+MAKE_NETLISTEN_OPTION( AUTOAIM, "Auto Aim", &MEOS_NetListenAutoAim, MenuHostRules.autoAim );
 
 #undef MAKE_NETLISTEN_OPTION
 
@@ -1724,6 +1755,8 @@ static MenuRangeInt32_t MEO_NETLISTEN_LIVES = MAKE_MENURANGE( &MenuHostRules.lif
 static MenuRangeInt32_t MEO_NETLISTEN_SCORE = MAKE_MENURANGE( &MenuHostScoreLimitIndex, &MF_Bluefont,
     0, ARRAY_SIZE(MenuHostScoreLimits) - 1, 0, ARRAY_SIZE(MenuHostScoreLimits), DisplayTypeInteger, MenuHostScoreLimits );
 static MenuFont_t MF_NetListenLongLabel;
+static MenuOption_t MEO_NETLISTEN_AUTOAIM_OVERRIDE = MAKE_MENUOPTION( &MF_Bluefont, &MEOS_OffOn, &MenuHostRules.allowAutoAimOverride );
+static MenuEntry_t ME_NETLISTEN_AUTOAIM_OVERRIDE = MAKE_MENUENTRY( "Allow Auto Aim Override", &MF_NetListenLongLabel, &MEF_BigOptionsRt, &MEO_NETLISTEN_AUTOAIM_OVERRIDE, Option );
 static MenuEntry_t ME_NETLISTEN_LIMIT = MAKE_MENUENTRY( "Number of Lives", &MF_NetListenLongLabel, &MEF_BigOptionsRt, &MEO_NETLISTEN_LIVES, RangeInt32 );
 static MenuRangeInt32_t MEO_NETLISTEN_TIME = MAKE_MENURANGE( &MenuHostTimeLimitIndex, &MF_Bluefont,
     0, ARRAY_SIZE(MenuHostTimeLimits) - 1, 0, ARRAY_SIZE(MenuHostTimeLimits), DisplayTypeInteger, MenuHostTimeLimits );
@@ -1755,6 +1788,7 @@ static MenuEntry_t *MEL_NETLISTENRULES[] = {
     &ME_NETLISTEN_INVENTORY,
     &ME_NETLISTEN_KEYS,
     &ME_NETLISTEN_AUTOAIM,
+    &ME_NETLISTEN_AUTOAIM_OVERRIDE,
     &ME_NETLISTEN_LIMIT,
     &ME_NETLISTEN_TIME,
 };
@@ -1930,6 +1964,9 @@ static MenuFileSelect_t M_USERMAP = MAKE_MENUFILESELECT( "Select A User Map", ".
 static MenuFileSelect_t M_NETLISTENMAP = MAKE_MENUFILESELECT( "Select A User Map", "./usermaps/", "*.map", MenuHostMapBrowser );
 
 static MenuFileSelect_t M_SOUND_SF2 = MAKE_MENUFILESELECT( "Select Sound Bank", "./", "*.sf2", sf2bankfile);
+static char MenuDemoDirectory[BMAX_PATH];
+static const char *MenuDemoBrowserStatus;
+static MenuFileSelect_t M_PLAYDEMO = MAKE_MENUFILESELECT( "Open Demo", "./", "*", MenuDemoDirectory );
 
 // MUST be in ascending order of MenuID enum values due to binary search
 static Menu_t Menus[] = {
@@ -2051,6 +2088,8 @@ static Menu_t Menus[] = {
     { &M_NETLISTENMAP, MENU_NETLISTENMAP, MENU_NETLISTEN, MA_Return, FileSelect },
     { &M_NETLISTENPASSWORD, MENU_NETLISTENPASSWORD, MENU_NETLISTEN, MA_None, TextForm },
     { &M_NETLISTENERROR, MENU_NETLISTENERROR, MENU_NETLISTEN, MA_Return, Message },
+    { nullptr, MENU_DEMOPLAYER, MENU_MAIN, MA_None, DemoPlayer },
+    { &M_PLAYDEMO, MENU_PLAYDEMO, MENU_DEMOPLAYER, MA_None, FileSelect },
     { &M_DHHUNTING, MENU_DHHUNTING, MENU_MAIN, MA_Return, Menu },
     { &M_DHTARGET, MENU_DHTARGET, MENU_MAIN, MA_Return, Menu },
     { &M_DHWEAPON, MENU_DHWEAPON, MENU_PREVIOUS, MA_Return, Menu },
@@ -2534,11 +2573,7 @@ void Menu_Init(void)
 
     if (DEER)
     {
-        MEL_MAIN[0] = &ME_MAIN_DHHUNTING;
-        MEL_MAIN[1] = &ME_MAIN_DHTARGET;
-        MEL_MAIN[2] = &ME_MAIN_DHTROPHIES;
-        MEL_MAIN[3] = &ME_MAIN_OPTIONS;
-        MEL_MAIN[4] = &ME_MAIN_HELP;
+        MenuMenu_ChangeEntryList(M_MAIN, MEL_MAIN_DH);
         M_MAIN.format = &MMF_Top_MainDH;
 
         MEL_MAIN_INGAME[0] = &ME_MAIN_RESUMEGAME;
@@ -2559,12 +2594,7 @@ void Menu_Init(void)
 
     if (REALITY)
     {
-        MEL_MAIN[0] = &ME_MAIN_NEWGAME;
-        MEL_MAIN[1] = &ME_MAIN_LOADGAME;
-        MEL_MAIN[2] = &ME_MAIN_OPTIONS;
-        MEL_MAIN[3] = &ME_MAIN_QUIT;
-        MEL_MAIN[4] = &ME_MAIN_HELP;
-        M_MAIN.numEntries = 4;
+        MenuMenu_ChangeEntryList(M_MAIN, MEL_MAIN_RT);
         M_MAIN.format = &MMF_Top_MainRT;
 
         MEL_MAIN_INGAME[0] = &ME_MAIN_NEWGAME_INGAME;
@@ -4855,6 +4885,12 @@ static int32_t Menu_EntryOptionModify(MenuEntry_t *entry, int32_t newOption)
     int32_t x;
     DukePlayer_t *ps = g_player[myconnectindex].ps;
 
+    if (entry->entry == &MEO_GAMESETUP_AIM_AUTO_NETWORK)
+    {
+        int const mode = newOption == kAutoAimUseServerSetting ? -1 : newOption;
+        return rnet::rules::setLocalAutoAimOverride(mode) ? 0 : -1;
+    }
+
     if (entry == &ME_GAMESETUP_DEMOREC)
     {
         if ((ps->gm&MODE_GAME))
@@ -5008,8 +5044,8 @@ static void Menu_EntryOptionDidModify(MenuEntry_t *entry)
     int domodechange = 0;
 #endif
 
-    if (entry == &ME_GAMESETUP_AIM_AUTO ||
-        entry == &ME_GAMESETUP_AIM_AUTO_DN64 ||
+    if (((entry == &ME_GAMESETUP_AIM_AUTO || entry == &ME_GAMESETUP_AIM_AUTO_DN64) &&
+         entry->entry != &MEO_GAMESETUP_AIM_AUTO_NETWORK) ||
         entry == &ME_GAMESETUP_WEAPSWITCH_PICKUP ||
         entry == &ME_PLAYER_NAME ||
         entry == &ME_PLAYER_COLOR ||
@@ -5203,6 +5239,13 @@ This is polled when the menu code is populating the screen but for some reason d
 */
 static int32_t Menu_EntryOptionSource(MenuEntry_t *entry, int32_t currentValue)
 {
+    if (entry->entry == &MEO_GAMESETUP_AIM_AUTO_NETWORK)
+    {
+        if (!rnet::rules::canOverrideAutoAim())
+            return rnet::rules::localAutoAim();
+        int const mode = rnet::rules::localAutoAimOverride();
+        return mode < 0 ? kAutoAimUseServerSetting : mode;
+    }
     if (entry == &ME_GAMESETUP_WEAPSWITCH_PICKUP)
         return (ud.weaponswitch & 1) ? ((ud.weaponswitch & 4) ? 2 : 1) : 0;
     else if (entry == &ME_SOUND_DUKETALK)
@@ -5542,24 +5585,71 @@ void klistbookends(BUILDVFS_FIND_REC *start)
     }
 }
 
-static void Menu_FileSelectInit(MenuFileSelect_t *object)
+static void Menu_DemoBrowserList(MenuFileSelect_t *object)
 {
-    fnlist_clearnames(&object->fnlist);
-
-    if (object->destination[0] == 0)
+    auto *path = object->destination;
+    if (!path[0])
     {
-        BDIR * usermaps = Bopendir(object->startdir);
-        if (usermaps)
+        if (Bgetcwd(path, sizeof(MenuDemoDirectory) - 1))
         {
-            Bclosedir(usermaps);
-            Bstrcpy(object->destination, object->startdir);
+#ifdef _WIN32
+            for (char *p = path; *p; ++p)
+                if (*p == '\\')
+                    *p = '/';
+#endif
+            size_t const length = Bstrlen(path);
+            if (path[length - 1] != '/')
+                Bstrcat(path, "/");
         }
         else
-            Bstrcpy(object->destination, "./");
+            Bstrcpy(path, object->startdir);
     }
-    Bcorrectfilename(object->destination, 1);
 
-    fnlist_getnames(&object->fnlist, object->destination, object->pattern, 0, 0);
+    int32_t const previousPathSearchMode = pathsearchmode;
+    pathsearchmode = 1;
+    fnlist_getnames(&object->fnlist, path, object->pattern, BUILDVFS_FIND_DRIVE, 0);
+    pathsearchmode = previousPathSearchMode;
+
+    for (auto *file = object->fnlist.findfiles; file;)
+    {
+        auto *next = file->next;
+        auto const *extension = Bstrrchr(file->name, '.');
+        if (!extension || (Bstrcasecmp(extension, ".edm") && Bstrcasecmp(extension, ".dmo")
+                           && (Bstrcasecmp(extension, ".rnpd") || !rnet::canPlayDemos())))
+        {
+            if (file->prev)
+                file->prev->next = next;
+            else
+                object->fnlist.findfiles = next;
+            if (next)
+                next->prev = file->prev;
+            Xfree(file);
+            --object->fnlist.numfiles;
+        }
+        file = next;
+    }
+}
+
+static void Menu_FileSelectInit(MenuFileSelect_t *object)
+{
+    if (object == &M_PLAYDEMO)
+        Menu_DemoBrowserList(object);
+    else
+    {
+        if (object->destination[0] == 0)
+        {
+            if (auto *dir = Bopendir(object->startdir))
+            {
+                Bclosedir(dir);
+                Bstrcpy(object->destination, object->startdir);
+            }
+            else
+                Bstrcpy(object->destination, "./");
+        }
+        Bcorrectfilename(object->destination, 1);
+        fnlist_getnames(&object->fnlist, object->destination, object->pattern, 0, 0);
+    }
+
     object->findhigh[0] = object->fnlist.finddirs;
     object->findhigh[1] = object->fnlist.findfiles;
 
@@ -5574,6 +5664,51 @@ static void Menu_FileSelectInit(MenuFileSelect_t *object)
         object->currentList = 1;
 
     KB_FlushKeyboardQueue();
+}
+
+static void Menu_DemoBrowserSelect(MenuFileSelect_t *object, const BUILDVFS_FIND_REC *selected)
+{
+    char path[BMAX_PATH];
+    bool const isDirectory = object->currentList == 0;
+    if (isDirectory && Bstrcmp(selected->name, "..") == 0)
+    {
+        Bstrncpyz(path, object->destination, sizeof(path));
+        path[Bstrlen(path) - 1] = '\0';
+        auto *separator = Bstrrchr(path, '/');
+        if (!separator)
+            return;
+        separator[1] = '\0';
+    }
+    else
+    {
+        char const *parent = selected->source == BUILDVFS_SOURCE_DRIVE ? "" : object->destination;
+        int const length = Bsnprintf(path, sizeof(path), "%s%s%s", parent, selected->name, isDirectory ? "/" : "");
+        if (length < 0 || size_t(length) >= sizeof(path))
+        {
+            MenuDemoBrowserStatus = "This path is too long.";
+            return;
+        }
+    }
+
+    if (!isDirectory)
+    {
+        if (demoPlayer::open(path))
+            Menu_AnimateChange(MENU_DEMOPLAYER, MA_None);
+        else
+            MenuDemoBrowserStatus = "Could not open demo. Check the console.";
+        return;
+    }
+
+    auto *dir = Bopendir(path);
+    if (!dir)
+    {
+        MenuDemoBrowserStatus = "Could not open folder.";
+        return;
+    }
+    Bclosedir(dir);
+    MenuDemoBrowserStatus = nullptr;
+    Bstrncpyz(object->destination, path, sizeof(MenuDemoDirectory));
+    Menu_FileSelectInit(object);
 }
 
 static void Menu_FileSelect(int32_t input)
@@ -6026,6 +6161,13 @@ int Menu_Change(MenuID_t cm)
     Menu_MaybeSetSelectionToChild(m_currentMenu, beginMenu->menuID);
     Menu_AboutToStartDisplaying(m_currentMenu);
     Menu_ChangingTo(m_currentMenu);
+    if (g_currentMenu == MENU_DEMOPLAYER && beginMenu->menuID == MENU_MAIN)
+    {
+        demoPlayer::enter();
+        S_SetDemoPlayerMenuMusicSuppressed(true);
+    }
+    else if (g_currentMenu == MENU_MAIN)
+        S_SetDemoPlayerMenuMusicSuppressed(false);
 
 #if !defined EDUKE32_TOUCH_DEVICES
     m_menuchange_watchpoint = 1;
@@ -6110,6 +6252,7 @@ int32_t Menu_IsTextInput(Menu_t *cm)
         case TextForm:
         case FileSelect:
         case Message:
+        case DemoPlayer:
             return 1;
             break;
         case Panel:
@@ -6134,6 +6277,7 @@ static inline int32_t Menu_BlackTranslucentBackgroundOK(MenuID_t cm)
     {
         case MENU_COLCORR:
         case MENU_COLCORR_INGAME:
+        case MENU_DEMOPLAYER:
             return 0;
             break;
         default:
@@ -7330,6 +7474,42 @@ static int32_t Menu_RunInput_MouseAdvance(void)
     return MOUSEACTIVECONDITIONAL(!m_mousecaught && g_mouseClickState == MOUSE_RELEASED);
 }
 
+void Menu_OpenDemoBrowser(void)
+{
+    MenuDemoBrowserStatus = nullptr;
+    Menu_AnimateChange(MENU_PLAYDEMO, MA_None);
+}
+
+void Menu_CloseDemoPlayer(void)
+{
+    demoPlayer::close();
+    ready2send = 0;
+    g_noLogoAnim = 1;
+    g_player[myconnectindex].ps->gm = MODE_MENU | MODE_DEMO;
+    g_player[myconnectindex].ps->fta = 0;
+    for (int &time : user_quote_time)
+        time = 0;
+    Menu_Open(myconnectindex);
+    Menu_AnimateChange(MENU_MAIN, MA_None);
+}
+
+bool Menu_DemoPlayerMouse(vec2_t &pos, vec2_t &pressPos)
+{
+    if (g_currentMenu != MENU_DEMOPLAYER || !Menu_RunInput_MouseAdvance())
+        return false;
+
+    pos = m_mousepos;
+    pressPos = m_mousedownpos;
+    m_mousecaught = 1;
+    return true;
+}
+
+bool Menu_DemoPlayerHover(vec2_t &pos)
+{
+    pos = m_mousepos;
+    return MOUSEACTIVECONDITIONAL(g_currentMenu == MENU_DEMOPLAYER);
+}
+
 static int32_t Menu_RunInput_MouseReturn_status;
 
 #if !defined EDUKE32_TOUCH_DEVICES
@@ -7338,7 +7518,7 @@ static void Menu_Run_MouseReturn(Menu_t *cm, const vec2_t origin)
     if (!MOUSEACTIVECONDITION)
         return;
 
-    if (cm->menuID == MENU_MAIN)
+    if (cm->menuID == MENU_MAIN || cm->menuID == MENU_DEMOPLAYER)
         return;
 
     uint32_t const posx = tilesiz[SELECTDIR].y * SELECTDIR_z;
@@ -7508,9 +7688,28 @@ static void Menu_Run(Menu_t *cm, const vec2_t origin)
             // black translucent background underneath file lists
             Menu_BlackRectangle(origin.x + (36<<16), origin.y + (42<<16), 248<<16, 123<<16, 1|32);
 
-            // path
-            Bsnprintf(tempbuf, sizeof(tempbuf), "Path: %s", object->destination);
-            mgametext(origin.x + object->format[0]->pos.x, origin.y + (32<<16), tempbuf);
+            if (object == &M_PLAYDEMO)
+            {
+                char const *path = object->destination;
+                size_t const length = Bstrlen(path);
+                size_t const visibleTail = 48;
+                if (length > visibleTail)
+                    Bsnprintf(tempbuf, sizeof(tempbuf), "Path: ...%s", path + length - visibleTail);
+                else
+                    Bsnprintf(tempbuf, sizeof(tempbuf), "Path: %s", path);
+                const int32_t y = origin.y + (30<<16);
+                Menu_Text(origin.x + object->format[0]->pos.x, y, &MF_Minifont, tempbuf, MT_Literal, 0, ydim-1);
+                Menu_Text(origin.x + object->format[0]->pos.x, origin.y + (38<<16), &MF_Minifont, "Folders", 0, 0, ydim-1);
+                Menu_Text(origin.x + object->format[1]->pos.x, origin.y + (38<<16), &MF_Minifont, "Demos", 0, 0, ydim-1);
+
+                if (MenuDemoBrowserStatus || !object->fnlist.numfiles)
+                    mgametextcenter(origin.x, origin.y + (175<<16), MenuDemoBrowserStatus ? MenuDemoBrowserStatus : "No demos in this folder.");
+            }
+            else
+            {
+                Bsnprintf(tempbuf, sizeof(tempbuf), "Path: %s", object->destination);
+                mgametext(origin.x + object->format[0]->pos.x, origin.y + (32<<16), tempbuf);
+            }
 
             uint8_t column_status[2] = { 0, MT_RightSide };
 
@@ -7566,11 +7765,16 @@ static void Menu_Run(Menu_t *cm, const vec2_t origin)
                             const int32_t mousex = origin.x + thisx;
                             const int32_t mousey = origin.y + y_upper + thisy + (height>>1);
 
+                            if (object == &M_PLAYDEMO)
+                                status |= MT_Literal;
                             vec2_t textdim = Menu_Text(mousex, mousey, object->font[i], tempbuf, status, ydim_upper, ydim_lower);
+                            int32_t const hitY = object == &M_PLAYDEMO ? mousey - (height >> 1) : mousey;
+                            int32_t const hitWidth = object == &M_PLAYDEMO
+                                ? MenuFileSelect_scrollbar_rightedge[i] - thisx : textdim.x;
 
-                            if (MOUSEACTIVECONDITIONAL(cm == m_currentMenu && !Menu_MouseOutsideBounds(&m_mousepos, mousex, mousey, textdim.x, object->font[i]->get_yline())))
+                            if (MOUSEACTIVECONDITIONAL(cm == m_currentMenu && !Menu_MouseOutsideBounds(&m_mousepos, mousex, hitY, hitWidth, height)))
                             {
-                                if (MOUSEWATCHPOINTCONDITIONAL(Menu_MouseOutsideBounds(&m_prevmousepos, mousex, mousey, textdim.x, object->font[i]->get_yline())))
+                                if (MOUSEWATCHPOINTCONDITIONAL(Menu_MouseOutsideBounds(&m_prevmousepos, mousex, hitY, hitWidth, height)))
                                 {
                                     object->findhigh[i] = dir;
                                     object->currentList = i;
@@ -7578,7 +7782,7 @@ static void Menu_Run(Menu_t *cm, const vec2_t origin)
                                     Menu_RunInput_FileSelect_MovementVerify(object);
                                 }
 
-                                if (!m_mousecaught && g_mouseClickState == MOUSE_RELEASED && !Menu_MouseOutsideBounds(&m_mousedownpos, mousex, mousey, textdim.x, object->font[i]->get_yline()))
+                                if (!m_mousecaught && g_mouseClickState == MOUSE_RELEASED && !Menu_MouseOutsideBounds(&m_mousedownpos, mousex, hitY, hitWidth, height))
                                 {
                                     object->findhigh[i] = dir;
                                     object->currentList = i;
@@ -7614,6 +7818,11 @@ static void Menu_Run(Menu_t *cm, const vec2_t origin)
 
             break;
         }
+
+        case DemoPlayer:
+            if (cm == m_currentMenu)
+                demoPlayer::draw();
+            break;
 
         case Panel:
         {
@@ -8125,6 +8334,9 @@ static void Menu_RunInput_EntryString_Cancel(/*MenuEntry_t *entry, */MenuString_
 
 static void Menu_RunInput_FileSelect_MovementVerify(MenuFileSelect_t *object)
 {
+    if (!object->findhigh[object->currentList])
+        return;
+
     const int32_t listytop = object->format[object->currentList]->pos.y;
     const int32_t listybottom = klabs(object->format[object->currentList]->bottomcutoff);
     const int32_t ytop = listytop + object->findhigh[object->currentList]->type * (object->font[object->currentList]->get_yline() + object->getMarginBottom(object->currentList));
@@ -8138,11 +8350,12 @@ static void Menu_RunInput_FileSelect_MovementVerify(MenuFileSelect_t *object)
 
 static void Menu_RunInput_FileSelect_Movement(MenuFileSelect_t *object, MenuMovement_t direction)
 {
+    if (direction != MM_Swap && !object->findhigh[object->currentList])
+        return;
+
     switch (direction)
     {
         case MM_Up:
-            if (!object->findhigh[object->currentList])
-                break;
             if (object->findhigh[object->currentList]->prev)
             {
                 object->findhigh[object->currentList] = object->findhigh[object->currentList]->prev;
@@ -8154,8 +8367,6 @@ static void Menu_RunInput_FileSelect_Movement(MenuFileSelect_t *object, MenuMove
             break;
 
         case MM_Down:
-            if (!object->findhigh[object->currentList])
-                break;
             if (object->findhigh[object->currentList]->next)
             {
                 object->findhigh[object->currentList] = object->findhigh[object->currentList]->next;
@@ -8179,10 +8390,17 @@ static void Menu_RunInput_FileSelect_Movement(MenuFileSelect_t *object, MenuMove
 
 static void Menu_RunInput_FileSelect_Select(MenuFileSelect_t *object)
 {
-    if (!object->findhigh[object->currentList])
+    auto const *selected = object->findhigh[object->currentList];
+    if (!selected)
         return;
 
-    Bstrcat(object->destination, object->findhigh[object->currentList]->name);
+    if (object == &M_PLAYDEMO)
+    {
+        Menu_DemoBrowserSelect(object, selected);
+        return;
+    }
+
+    Bstrcat(object->destination, selected->name);
 
     if (object->currentList == 0)
     {
@@ -8201,6 +8419,16 @@ static void Menu_RunInput(Menu_t *cm)
 {
     switch (cm->type)
     {
+        case DemoPlayer:
+            if (I_EscapeTrigger())
+            {
+                I_EscapeTriggerClear();
+                demoPlayer::toggleUi();
+            }
+            else
+                demoPlayer::input();
+            break;
+
         case Panel:
         {
             auto *panel = (MenuPanel_t*)cm->object;
@@ -8282,11 +8510,12 @@ static void Menu_RunInput(Menu_t *cm)
 
                 S_PlaySound(REALITY ? 0x33: EXITMENUSOUND);
 
-                object->destination[0] = 0;
+                if (object != &M_PLAYDEMO)
+                    object->destination[0] = 0;
 
                 Menu_FileSelect(0);
 
-                Menu_AnimateChange(cm->parentID, MA_Return);
+                Menu_AnimateChange(cm->parentID, cm->parentAnimation);
             }
             else if (I_AdvanceTrigger())
             {
@@ -8391,7 +8620,7 @@ static void Menu_RunInput(Menu_t *cm)
                 // JBF 20040208: seek to first name matching pressed character
                 char ch2, ch;
                 ch = KB_GetCh();
-                if (ch > 0 && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')))
+                if (object->findhigh[object->currentList] && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')))
                 {
                     BUILDVFS_FIND_REC *seeker = object->findhigh[object->currentList]->usera;
                     if (ch >= 'a')
@@ -8989,16 +9218,31 @@ void M_DisplayMenus(void)
     if (!(g_player[myconnectindex].ps->gm&MODE_GAME))
         totalclocklock = totalclock;
 
-    if (!Menu_IsTextInput(m_currentMenu) && KB_KeyPressed(sc_Q))
+    bool const demoUiHidden = g_currentMenu == MENU_DEMOPLAYER && demoPlayer::hidden();
+    if (!demoUiHidden && !Menu_IsTextInput(m_currentMenu) && KB_KeyPressed(sc_Q))
         Menu_AnimateChange(MENU_QUIT, MA_Advance);
 
     int32_t mousestatus = mouseReadAbs(&m_mousepos, &g_mouseAbs);
     if (mousestatus && g_mouseClickState == MOUSE_PRESSED)
         m_mousedownpos = m_mousepos;
 
+    bool const networkAutoAim = rnet::active();
+    bool const autoAimLocked = networkAutoAim && !rnet::rules::canOverrideAutoAim();
+    ME_GAMESETUP_AIM_AUTO.entry = networkAutoAim ? &MEO_GAMESETUP_AIM_AUTO_NETWORK : &MEO_GAMESETUP_AIM_AUTO;
+    ME_GAMESETUP_AIM_AUTO_DN64.entry = networkAutoAim ? &MEO_GAMESETUP_AIM_AUTO_NETWORK : &MEO_GAMESETUP_AIM_AUTO_DN64;
+    MenuEntry_DisableOnCondition(&ME_GAMESETUP_AIM_AUTO, autoAimLocked);
+    MenuEntry_DisableOnCondition(&ME_GAMESETUP_AIM_AUTO_DN64, autoAimLocked);
     Menu_RunInput(m_currentMenu);
 
     g_player[myconnectindex].ps->gm &= (0xff-MODE_TYPE);
+
+    if (g_currentMenu == MENU_DEMOPLAYER && demoPlayer::hidden())
+    {
+        g_mouseClickState = MOUSE_IDLE;
+        m_mousecaught = 0;
+        return;
+    }
+
     // g_player[myconnectindex].ps->fta = 0;
 
     int32_t const backgroundOK = ud.menubackground && Menu_BlackTranslucentBackgroundOK(g_currentMenu);

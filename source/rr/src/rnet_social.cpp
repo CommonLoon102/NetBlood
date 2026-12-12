@@ -3,6 +3,7 @@
 #include "rnet_social_model.h"
 #include "rnet.h"
 #include "duke3d.h"
+#include "demoplayer.h"
 #include "input.h"
 #include "rnet_presence.h"
 #include "rnet_rules.h"
@@ -20,8 +21,16 @@ extern char smalltextfont[2048];
 namespace rnet { namespace social {
 namespace {
 enum : uint8_t { RosterMessage = SocialFirst, ChatRequest, ChatDisplay, VoteRequest,
-                 BallotRequest, VoteState, ProfileRequest };
+                 BallotRequest, VoteState, ProfileRequest, KillMessage };
 enum : uint8_t { MapVote, NextVote, RestartVote, ShuffleVote };
+enum class KillNoticeKind : uint8_t { Kill, KilledBy, SelfDeath };
+constexpr uint32_t KillNoticeDurationMs = 3000;
+struct KillNotice
+{
+    std::string text;
+    uint32_t map = 0, expires = 0;
+};
+KillNotice killNotice, deathNotice;
 struct Row
 {
     bool present = false;
@@ -102,6 +111,49 @@ void announce(const std::string& message, int player = -1)
     if (player < 0) { broadcast(ChatDisplay, out.data); notice(message); }
     else if (player == localPlayer() && !dedicated()) notice(message);
     else send(player, ChatDisplay, out.data);
+}
+
+void showKillNotice(KillNoticeKind kind, const std::string& name)
+{
+    auto& notice = kind == KillNoticeKind::Kill ? killNotice : deathNotice;
+    switch (kind)
+    {
+        case KillNoticeKind::Kill: notice.text = "You killed " + name; break;
+        case KillNoticeKind::KilledBy: notice.text = "You have been killed by " + name; break;
+        case KillNoticeKind::SelfDeath: notice.text = "You have killed yourself"; break;
+    }
+    notice.map = mapSerial();
+    notice.expires = timerGetTicks() + KillNoticeDurationMs;
+}
+
+void sendKillNotice(int player, KillNoticeKind kind, const char* name = "")
+{
+    auto const cleanName = cleanText(name, 31);
+    if (kind != KillNoticeKind::SelfDeath && cleanName.empty()) return;
+    if (player == localPlayer()) showKillNotice(kind, cleanName);
+
+    Writer out;
+    out.byte(static_cast<uint8_t>(kind));
+    out.text(cleanName);
+    send(player, KillMessage, out.data);
+}
+
+void drawKillNotice(const KillNotice& notice, int y, int pal, uint32_t now)
+{
+    if (notice.map != mapSerial() || int32_t(notice.expires - now) <= 0) return;
+
+    auto const& font = MF_Bluefont;
+    auto const* text = notice.text.c_str();
+    constexpr int x = 160<<16;
+    constexpr int maxWidth = 304<<16;
+    constexpr int rotatespriteFlags = 2 | 8 | 16 | ROTATESPRITE_FULL16;
+    int const textFlags = font.textflags | TEXT_XCENTER | TEXT_YCENTER | TEXT_LITERALESCAPE;
+    int const width = G_ScreenTextSize(font.tilenum, x, y, font.zoom, 0, text, rotatespriteFlags,
+        font.emptychar.x, font.emptychar.y, font.between.x, font.between.y, textFlags, 0, 0, xdim-1, ydim-1).x;
+    int const zoom = width > maxWidth ? mulscale16(font.zoom, divscale16(maxWidth, width)) : font.zoom;
+    G_ScreenText(font.tilenum, x, y, zoom, 0, 0, text, 0, pal, rotatespriteFlags, 0,
+        font.emptychar.x, font.emptychar.y, font.between.x, font.between.y, textFlags, 0, 0, xdim-1, ydim-1);
+    pub = pus = NUMPAGES;
 }
 
 std::array<netteams::Member, MAXPLAYERS> teamRoster(int excluded = -1)
@@ -376,9 +428,19 @@ void scoreboard(const std::string& endpoint, uint32_t portColor)
     int width = 316 * scale, height = (32 + int(order.size()) * 10 + (endpoint.empty() ? 0 : 4)) * scale;
     int x = (xdim - width) / 2, y = (ydim - height) / 2;
     rect(x, y, width, height, 0x121820);
-    text(x + 8*scale, y + 3*scale, scale, rules::intermission() ? "FINAL SCORES" : "SCOREBOARD", 0xffcc44);
-    if (rules::intermission())
+    bool const intermission = rules::intermission();
+    text(x + 8*scale, y + 3*scale, scale, intermission ? "FINAL SCORES" : "SCOREBOARD", 0xffcc44);
+    if (int const limit = rules::scoreLimit())
+        text(x + 104*scale, y + 3*scale, scale, "SCORE LIMIT " + std::to_string(limit));
+    int const seconds = rules::matchSecondsRemaining();
+    if (intermission)
         text(x + 192*scale, y + 3*scale, scale, "NEXT MAP IN " + std::to_string(rules::remainingSeconds()));
+    else if (seconds >= 0)
+    {
+        char timer[32];
+        std::snprintf(timer, sizeof(timer), "TIME LEFT %d:%02d", seconds / 60, seconds % 60);
+        text(x + 192*scale, y + 3*scale, scale, timer, 0xffcc44);
+    }
     int rowY = y + 14*scale;
     text(x+8*scale,rowY,scale,"LOC"); text(x+24*scale,rowY,scale,"PING");
     text(x+48*scale,rowY,scale,"TIME"); text(x+80*scale,rowY,scale,"NAME");
@@ -471,6 +533,7 @@ std::vector<std::pair<uint8_t, std::vector<uint8_t>>> demoState()
 
 void init()
 {
+    killNotice = {}; deathNotice = {};
     rows = {}; finalRows = {}; generations = {}; chatTime = {}; joinOrder = {}; cooldown = {};
     vote = {}; generation = rosterSent = snapshotSequence = snapshotTime = snapshotMap = 0; order = 0;
     chatTeam = haveSnapshot = frozen = forceScores = false;
@@ -585,6 +648,18 @@ void sendChat(const char* message, bool toTeam)
     else { Writer out; out.byte(toTeam); out.text(value); send(-1, ChatRequest, out.data); }
 }
 
+void playerFragged(int victim, int killer)
+{
+    if (!server() || !playing(victim) || !playerSlot(killer)) return;
+    if (victim == killer)
+        sendKillNotice(victim, KillNoticeKind::SelfDeath);
+    else
+    {
+        sendKillNotice(victim, KillNoticeKind::KilledBy, g_player[killer].user_name);
+        if (playing(killer)) sendKillNotice(killer, KillNoticeKind::Kill, g_player[victim].user_name);
+    }
+}
+
 void chatInput()
 {
     if (KB_KeyPressed(sc_Tab)) { chatTeam = !chatTeam; KB_ClearKeyDown(sc_Tab); }
@@ -643,7 +718,7 @@ void castBallot(bool yes)
 
 bool handle(int sender, uint8_t type, const std::vector<uint8_t>& payload)
 {
-    if (type < RosterMessage || type > ProfileRequest) return false;
+    if (type < RosterMessage || type > KillMessage) return false;
     Reader in(payload);
     if (server())
     {
@@ -673,6 +748,13 @@ bool handle(int sender, uint8_t type, const std::vector<uint8_t>& payload)
     if (type == ChatDisplay)
     {
         auto value = in.text(250); if (in.done()) notice(value);
+    }
+    else if (type == KillMessage)
+    {
+        auto const kind = static_cast<KillNoticeKind>(in.byte());
+        auto const name = in.text(31);
+        if (in.done() && kind <= KillNoticeKind::SelfDeath && (kind == KillNoticeKind::SelfDeath) == name.empty())
+            showKillNotice(kind, name);
     }
     else if (type == RosterMessage)
     {
@@ -728,10 +810,9 @@ void snapshot(uint32_t sequence, unsigned pending, bool rateDelayed)
     }
     uint32_t gap = haveSnapshot ? sequence - snapshotSequence : 1;
     if (haveSnapshot && (gap == 0 || gap > 0x7fffffffu)) return;
-    netLagometerSnapshot(ping(localPlayer()), int(std::min(128u,gap-1)), rateDelayed);
+    netLagometerSnapshot(ping(localPlayer()), int(gap - 1), rateDelayed, rnet::tick(), TickRate);
     netLagometerCommandAck(pending);
     snapshotSequence = sequence; snapshotTime = timerGetTicks(); haveSnapshot = true;
-    netLagometerDisconnect(false);
 }
 
 void frame(int timingOffsetMs) { netLagFrame(timingOffsetMs); }
@@ -745,7 +826,8 @@ void scoreboardInput()
 
 void prepareDraw()
 {
-    bool const showScores = active() && inGame() && (rules::intermission() || (forceScores && scoreboardAvailable()));
+    bool const showScores = active() && inGame() && !demoPlayer::packetPlaybackMenu()
+        && (rules::intermission() || (forceScores && scoreboardAvailable()));
     bool showScoreboardHint = false;
     if (client() && inGame() && !showScores && !rules::intermission()
         && !rules::cinematicPlaying() && scoreboardAvailable())
@@ -770,12 +852,21 @@ void draw()
     {
         uint32_t age = timerGetTicks() - snapshotTime;
         netLagFrame(int(std::min(age,60000u)) - int(1000/TickRate));
-        netLagometerDisconnect(age > 1000 && inGame());
+        bool const expectingSnapshots = inGame() && !rules::intermission() && !rules::cinematicPlaying();
+        netLagometerSnapshotAge(expectingSnapshots ? age : 0);
         netLagDraw(scale(ydim, fragbarheight(), 200));
     }
-    drawMatchOverlay(drawScores);
+    // The toolbar handles input after prepareDraw, and can be revealed in this frame.
+    bool const showScores = demoPlayer::packetPlaybackMenu() ? inGame() && demoPlayer::showScoreboard() : drawScores;
+    drawMatchOverlay(showScores);
     // The scoreboard can cover the frame and status bar outside the 3D view.
-    if (drawScores) pub = pus = NUMPAGES;
+    if (showScores) pub = pus = NUMPAGES;
+    if (hud_killmessages && inGame() && !showScores && !rules::cinematicPlaying() && scoreboardAvailable())
+    {
+        auto const now = timerGetTicks();
+        drawKillNotice(killNotice, 50<<16, MF_Bluefont.pal, now);
+        drawKillNotice(deathNotice, 150<<16, G_GetTeamPalette(1), now);
+    }
     int const labelY = std::max(25, fragbarheight() + 1);
     if (drawScoreboardHint)
     {

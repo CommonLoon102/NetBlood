@@ -108,6 +108,7 @@ PKT_STARTGAME gPacketStartGame;
 #include "timer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -133,6 +134,10 @@ static_assert(sizeof(gNetPassword) == netpassword::MaxBytes + 1, "Password stora
 namespace
 {
 using Bytes = std::vector<uint8_t>;
+// The usual manifest frame is unchanged for exact-content peers. A distinct
+// frame precedes the manifest when the peers need to compare gameplay data.
+constexpr uint32_t kCompatibleContentOffer = 0x3143424e; // NBC1
+constexpr char kIncompatibleMapArtwork[] = "Game content mismatch: this map requires matching artwork.";
 std::string stunOption, clientPublicEndpoint, connectionError;
 bool hasStunOption = false, clientTransportConnected = false;
 std::string passwordOption, serverPassword, clientPasswordError;
@@ -175,9 +180,12 @@ struct ClientSlot
     bool                  addonPending = false;
     std::shared_ptr<MapWindow> addonWindow;
     bool                  authenticated = false, rejected = false;
+    bool                  compatibilityOffered = false;
     uint32_t              contentFingerprint = 0;
+    uint8_t               differentArtGroups = 0;
     std::shared_ptr<MapWindow> mapWindow;
     bool                  admitted = false, active = false, ready = false, pendingReady = false, pendingDrop = false, pendingLoops = false;
+    int                   autoAimOverride = -1;
     netwire::CommandQueue commands;
     GINPUT                lastInput     = {};
     uint32_t              lastInputTime = 0;
@@ -199,6 +207,8 @@ ClientSlot                   slots[kMaxPlayers];
 struct CoopReconnect { std::string identity; netcoop::LifeState lives; bool downed; };
 std::deque<CoopReconnect>     coopReconnects;
 int                          listenCoopLives = 0;
+int                          listenAutoAim = 0;
+bool                         listenAllowAutoAimOverride = false;
 uint64_t                     nextJoinOrder = 0;
 netscoreboard::State          scoreboard;
 netintermission::State        intermission;
@@ -220,7 +230,11 @@ size_t                       pendingClientBytes = 0;
 unsigned                     snapshotBudget     = 0;
 uint32_t                     contentCRC         = 0;
 bool                         clientContentChecked = false;
-std::string                  addonProfileError, serverAddonId, clientAddonId;
+bool                         clientContentPrompt = false;
+uint32_t                     clientContentOffer = 0;
+unsigned                     clientContentAssetCount = 0;
+uint8_t                      clientDifferentArtGroups = 0;
+std::string                  addonProfileError, serverAddonTransferId, clientAddonTransferId, clientAddonId;
 Bytes                        serverAddonManifest;
 netaddon::Profile            clientAddonProfile;
 netaddon::Cache              clientAddonCache;
@@ -231,16 +245,44 @@ uint64_t                     clientAddonBytes = 0, clientAddonTotal = 0;
 NetDemoInfo                  replayInfo;
 bool                         replayFirstWelcome  = false;
 bool                         playbackEndReported = false;
+struct PacketDemoControl
+{
+    NetDemoPlayback state;
+    std::string path;
+    Bytes checkpointSnapshot;
+    double progress = 0.;
+    double lastClock = 0.;
+    uint64_t seekTarget = 0;
+    bool rewind = false;
+    bool finished = false;
+    bool loadingMap = false;
+};
+PacketDemoControl packetDemo;
+void failPacketDemo(std::string error)
+{
+    netClosePacketDemo();
+    LOG_F(ERROR, "NET demo playback failed: %s", error.c_str());
+    packetDemo.state.error = std::move(error);
+}
 int                          recordSlot          = -1;
 bool                         recordNeedsWelcome = false, recordResetClock = false;
+CachedSnapshot               recordingBaseline;
 uint64_t                     sentMessages = 0, receivedMessages = 0, malformedMessages = 0, duplicateMessages = 0;
 std::deque<CachedSnapshot>   snapshotCache;
 std::deque<netwire::Command> commandHistory;
 std::deque<Bytes>            pendingClientPackets;
-Bytes                        lastWelcome, lastRecordedSnapshot;
+Bytes                        lastWelcome;
+struct ClientSnapshotInfo
+{
+    netwire::Header header;
+    uint32_t ack[kMaxPlayers] = {};
+    uint16_t mask = 0;
+};
+ClientSnapshotInfo           lastClientSnapshot;
 Bytes                        serverMapBytes, clientMapBytes;
 GAMEOPTIONS                  clientMapOptions = {};
 netwire::ServerRules          clientServerRules;
+int                          clientAutoAimOverride = -1;
 netvote::Vote                 mapVote;
 NetServerVoteAction           voteAction = NetServerVoteAction::Restart;
 size_t                       voteMapIndex = 0;
@@ -633,6 +675,12 @@ bool sendTo(ENetPeer *peer, uint32_t type, const Bytes &body, bool reliable = tr
     sentMessages++;
     return true;
 }
+bool sendAutoAimOverride(int mode)
+{
+    netwire::Writer writer;
+    netwire::writeAutoAimOverride(writer, clientSlotGeneration, mode);
+    return sendTo(serverPeer, netwire::Profile, writer.data);
+}
 void sendReject(ENetPeer *peer, const char *why)
 {
     // disconnect_later still permits queued incoming traffic. Once rejected,
@@ -758,7 +806,7 @@ void updateScoreboard()
     scoreboardHeartbeat = now;
     scoreboardDirty = false;
 }
-bool recordScoreboardBaseline()
+bool recordScoreboardBaseline(bool checkpointOnly)
 {
     if (netIsServer()) scoreboard = collectScoreboard();
     netwire::Writer writer;
@@ -768,12 +816,20 @@ bool recordScoreboardBaseline()
     header.session = session;
     header.generation = mapGeneration;
     // Sequence zero provides the current board when recording starts mid-map.
-    return netDemoRecordPacket(serverTick, netwire::encode(header, writer.data));
+    return netDemoRecordPacket(serverTick, netwire::encode(header, writer.data), false, checkpointOnly);
+}
+uint32_t presentationClock()
+{
+    auto const &demo = packetDemo.state;
+    if (!demo.active)
+        return timerGetTicks();
+    return uint32_t(demo.position / demo.tickRate) * 1000u
+        + uint32_t(demo.position % demo.tickRate) * 1000u / demo.tickRate;
 }
 netintermission::State currentIntermission()
 {
     auto state = intermission;
-    uint32_t const elapsed = timerGetTicks() - intermissionReceived;
+    uint32_t const elapsed = presentationClock() - intermissionReceived;
     state.remainingMs = elapsed >= state.remainingMs ? 0 : state.remainingMs - elapsed;
     return state;
 }
@@ -805,7 +861,7 @@ void publishIntermission(bool force = false)
     }
     intermissionHeartbeat = now;
 }
-bool recordIntermissionBaseline()
+bool recordIntermissionBaseline(bool checkpointOnly)
 {
     if (!intermission.active) return true;
     netwire::Writer writer;
@@ -814,7 +870,7 @@ bool recordIntermissionBaseline()
     header.type = netwire::Intermission;
     header.session = session;
     header.generation = mapGeneration;
-    return netDemoRecordPacket(serverTick, netwire::encode(header, writer.data));
+    return netDemoRecordPacket(serverTick, netwire::encode(header, writer.data), false, checkpointOnly);
 }
 const char* cinematicKind(netcinematic::Kind kind)
 {
@@ -960,7 +1016,16 @@ void finishLocalCinematic(const char* reason)
 }
 int serverAutoAim()
 {
-    return gDedicated ? netServerSettings().autoAim : ClipRange(gAutoAim, 0, 3);
+    return gDedicated ? netServerSettings().autoAim : listenAutoAim;
+}
+bool serverAllowsAutoAimOverride()
+{
+    return gDedicated ? netServerSettings().allowAutoAimOverride : listenAllowAutoAimOverride;
+}
+int serverPlayerAutoAim(int player)
+{
+    int const mode = slots[player].autoAimOverride;
+    return mode >= 0 && serverAllowsAutoAimOverride() ? mode : serverAutoAim();
 }
 int serverPlayerSkill()
 {
@@ -998,10 +1063,10 @@ void ensureServerPlayerName(int player)
 
 void enforceServerProfiles()
 {
-    for (auto& profile : gProfile)
+    for (int p = 0; p < kMaxPlayers; ++p)
     {
-        profile.nAutoAim = serverAutoAim();
-        profile.skill = serverPlayerSkill();
+        gProfile[p].nAutoAim = serverPlayerAutoAim(p);
+        gProfile[p].skill = serverPlayerSkill();
     }
 }
 void balanceTeams()
@@ -1040,6 +1105,7 @@ netwire::ServerRules serverRules()
     netwire::ServerRules rules;
     rules.maxPlayers = gInitialNetPlayers;
     rules.autoAim = serverAutoAim();
+    rules.allowAutoAimOverride = serverAllowsAutoAimOverride();
     rules.mapVoteEnabled = netServerSettings().mapVoteEnabled;
     rules.coopLives = netCoopLifeLimit();
     if (gDedicated)
@@ -1178,7 +1244,7 @@ void showVoteStatus(const netwire::VoteStatusPayload& status)
     bool const changed = status.id != clientVote.id || status.state != clientVote.state
         || status.yes != clientVote.yes || status.no != clientVote.no;
     clientVote = status;
-    clientVoteReceived = timerGetTicks();
+    clientVoteReceived = presentationClock();
     if (changed || !status.notice.empty()) logVoteStatus(status);
     if (status.rejected) LOG_F(INFO, "NET vote rejected: %s", status.notice.c_str());
     if (!status.notice.empty()) viewSetMessage(status.notice.c_str(), 10);
@@ -1360,7 +1426,7 @@ void handleVoteRequest(int p, const netwire::VoteRequestPayload& request)
         ? "Team shuffle vote started (30 seconds; use vote yes or vote no)"
         : "Map vote started (30 seconds; use vote yes or vote no)");
 }
-bool recordVoteBaseline()
+bool recordVoteBaseline(bool checkpointOnly)
 {
     auto status = netIsServer() ? voteStatus(recordSlot) : clientVote;
     auto options = netIsServer() ? voteOptions(false) : clientVoteOptions;
@@ -1368,7 +1434,7 @@ bool recordVoteBaseline()
     status.notice.clear(); status.rejected = 0;
     if (!netIsServer())
     {
-        uint32_t const elapsed = timerGetTicks() - clientVoteReceived;
+        uint32_t const elapsed = presentationClock() - clientVoteReceived;
         status.remainingMs -= std::min(elapsed, status.remainingMs);
         status.cooldownMs -= std::min(elapsed, status.cooldownMs);
     }
@@ -1376,9 +1442,9 @@ bool recordVoteBaseline()
     if (!netwire::writeVoteOptions(a, options) || !netwire::writeVoteStatus(b, status)) return false;
     netwire::Header h; h.session = session; h.generation = mapGeneration;
     h.type = netwire::VoteOptions;
-    if (!netDemoRecordPacket(serverTick, netwire::encode(h, a.data))) return false;
+    if (!netDemoRecordPacket(serverTick, netwire::encode(h, a.data), false, checkpointOnly)) return false;
     h.type = netwire::VoteStatus;
-    return netDemoRecordPacket(serverTick, netwire::encode(h, b.data));
+    return netDemoRecordPacket(serverTick, netwire::encode(h, b.data), false, checkpointOnly);
 }
 void configureStart(const GAMEOPTIONS &options)
 {
@@ -1453,6 +1519,11 @@ bool prepareClientLevel(const GAMEOPTIONS &options)
 void failMapDownload(const std::string &reason)
 {
     LOG_F(ERROR, "NET map download failed: %s", reason.c_str());
+    if (packetDemo.state.active)
+    {
+        failPacketDemo(reason);
+        return;
+    }
     netDisconnect();
     gStartNewGame = false;
     mapDownloadError = reason;
@@ -1460,6 +1531,12 @@ void failMapDownload(const std::string &reason)
 }
 bool startClientMap()
 {
+    if (clientDifferentArtGroups &&
+        (clientDifferentArtGroups & ~netMapCompatibleArtGroups(clientMapOptions.zLevelName, clientMapCRC)))
+    {
+        failMapDownload(kIncompatibleMapArtwork);
+        return false;
+    }
     if (!prepareClientLevel(clientMapOptions))
     {
         failMapDownload("Invalid map filename or level indices");
@@ -1534,6 +1611,9 @@ void removePlayer(int p)
 #ifndef NETCODE_DISABLE
 void sendWelcome(int p)
 {
+    auto& client = slots[p];
+    if (client.rejected)
+        return;
     enforceServerProfiles();
     Bytes       state, packed;
     std::string error;
@@ -1548,11 +1628,19 @@ void sendWelcome(int p)
                   p, int(gGameStarted), int(ready2send), int(gStartNewGame), mapGeneration);
         return;
     }
+    if (client.differentArtGroups &&
+        (client.differentArtGroups & ~netMapCompatibleArtGroups(gGameOptions.zLevelName, gGameOptions.uMapCRC)))
+    {
+        sendReject(client.peer, kIncompatibleMapArtwork);
+        return;
+    }
     netwire::Writer w;
     w.u32(p);
     w.u32(slots[p].generation);
     w.u32(gGameOptions.uMapCRC);
-    w.u32(contentCRC);
+    // Admission verified this peer's local content. Using its fingerprint
+    // also keeps recorded client bootstraps playable with its local files.
+    w.u32(client.contentFingerprint);
     w.u32(uint32_t(packed.size()));
     w.bytes(packed.data(), packed.size());
     netwire::writeServerRules(w, serverRules());
@@ -1594,7 +1682,7 @@ void pumpAddonDownloads()
                 break;
             }
             netwire::Writer writer;
-            writer.text(serverAddonId, 32);
+            writer.text(serverAddonTransferId, 32);
             writer.u32(uint32_t(c.addonFile));
             writer.u32(c.addonNext);
             writer.u32(uint32_t(bytes.size()));
@@ -1633,7 +1721,8 @@ void pumpMapDownloads()
     }
 }
 #endif
-Bytes snapshotBody(const Bytes &canonical, uint32_t id, uint32_t baseline, const Bytes *base)
+Bytes snapshotBody(const Bytes &canonical, uint32_t id, uint32_t baseline, const Bytes *base,
+                   const uint32_t (&ack)[kMaxPlayers], uint16_t mask)
 {
     Bytes       packed;
     std::string error;
@@ -1647,13 +1736,19 @@ Bytes snapshotBody(const Bytes &canonical, uint32_t id, uint32_t baseline, const
     w.u32(serverTick);
     w.u32(id);
     w.u32(delta ? baseline : 0);
-    for (int p = 0; p < kMaxPlayers; p++) w.u32(slots[p].commands.acknowledged);
-    w.u16(playerMask());
+    for (uint32_t sequence : ack) w.u32(sequence);
+    w.u16(mask);
     w.u32(uint32_t(packed.size()));
     w.bytes(packed.data(), packed.size());
     return w.data;
 }
-bool recordLoopBaseline()
+Bytes serverSnapshotBody(const Bytes &canonical, uint32_t id, uint32_t baseline, const Bytes *base)
+{
+    uint32_t ack[kMaxPlayers];
+    for (int p = 0; p < kMaxPlayers; p++) ack[p] = slots[p].commands.acknowledged;
+    return snapshotBody(canonical, id, baseline, base, ack, playerMask());
+}
+bool recordLoopBaseline(bool checkpointOnly)
 {
     std::vector<Bytes> events;
     netEventsBaseline(events);
@@ -1667,10 +1762,49 @@ bool recordLoopBaseline()
         h.session    = session;
         h.generation = mapGeneration;
         // Sequence zero is a replay-only loop baseline, not a received event.
-        if (!netDemoRecordPacket(serverTick, netwire::encode(h, w.data)))
+        if (!netDemoRecordPacket(serverTick, netwire::encode(h, w.data), false, checkpointOnly))
             return false;
     }
     return true;
+}
+bool recordPresentationBaseline(bool checkpointOnly = false)
+{
+    return recordLoopBaseline(checkpointOnly) && recordVoteBaseline(checkpointOnly)
+        && recordScoreboardBaseline(checkpointOnly) && recordIntermissionBaseline(checkpointOnly);
+}
+bool recordCheckpointWelcome(int slot, uint32_t slotGeneration, uint32_t mapCrc, const netwire::ServerRules &rules)
+{
+    if (!netDemoBeginCheckpoint(serverTick))
+        return false;
+
+    netwire::Writer w;
+    w.u32(slot);
+    w.u32(slotGeneration);
+    w.u32(mapCrc);
+    w.u32(contentCRC);
+    w.u32(0); // The next record is the ordinary full snapshot for this checkpoint.
+    w.u32(serverTick);
+    netwire::writeServerRules(w, rules);
+    netwire::Header h;
+    h.type = netwire::Welcome;
+    h.session = session;
+    h.generation = mapGeneration;
+    return netDemoRecordPacket(serverTick, netwire::encode(h, w.data), false, true);
+}
+bool recordClientSnapshot(const Bytes &canonical)
+{
+    auto const &snapshot = lastClientSnapshot;
+    bool const checkpoint = recordingBaseline.id && netDemoCheckpointDue(serverTick);
+    if (checkpoint && !recordCheckpointWelcome(myconnectindex, clientSlotGeneration, clientMapCRC, clientServerRules))
+        return false;
+
+    const Bytes *base = recordingBaseline.id && !checkpoint ? &recordingBaseline.state : nullptr;
+    Bytes body = snapshotBody(canonical, clientSnapshot, recordingBaseline.id, base, snapshot.ack, snapshot.mask);
+    if (body.empty() || !netDemoRecordPacket(serverTick, netwire::encode(snapshot.header, body)))
+        return false;
+    recordingBaseline.id = clientSnapshot;
+    recordingBaseline.state = canonical;
+    return !checkpoint || recordPresentationBaseline(true);
 }
 bool recordServerSnapshot(const Bytes &state, uint32_t id)
 {
@@ -1701,16 +1835,22 @@ bool recordServerSnapshot(const Bytes &state, uint32_t id)
         if (!netDemoRecordPacket(serverTick, envelope(netwire::Welcome, w.data), recordResetClock))
             return false;
         recordResetClock = false;
+        recordingBaseline.id = 0;
     }
-    Bytes body = snapshotBody(state, id, 0, nullptr);
+    bool const checkpoint = !recordNeedsWelcome && netDemoCheckpointDue(serverTick);
+    if (checkpoint && !recordCheckpointWelcome(recordSlot, slots[recordSlot].generation, gGameOptions.uMapCRC, serverRules()))
+        return false;
+
+    // The replay has the previous recorded state even if live peers acknowledged a different one.
+    const Bytes *base = recordingBaseline.id && !checkpoint ? &recordingBaseline.state : nullptr;
+    Bytes body = serverSnapshotBody(state, id, recordingBaseline.id, base);
     if (body.empty() || !netDemoRecordPacket(serverTick, envelope(netwire::Snapshot, body)))
         return false;
-    if (recordNeedsWelcome)
-    {
-        recordNeedsWelcome = false;
-        return recordLoopBaseline() && recordVoteBaseline() && recordScoreboardBaseline() && recordIntermissionBaseline();
-    }
-    return true;
+    recordingBaseline.id = id;
+    recordingBaseline.state = state;
+    bool const needsPresentation = recordNeedsWelcome || checkpoint;
+    recordNeedsWelcome = false;
+    return !needsPresentation || recordPresentationBaseline(checkpoint);
 }
 void failContentCheck(std::vector<netassets::Issue> issues, const std::string &reason)
 {
@@ -1755,6 +1895,87 @@ void failAddonDownload(std::string reason)
     viewSetErrorMessage("Cannot activate the server's addon. See the details on screen or in the console.");
 }
 #ifndef NETCODE_DISABLE
+void writeContentCompatibility(netwire::Writer& writer, const NetContentCompatibility& content)
+{
+    writer.bytes(content.gameplay.data(), content.gameplay.size());
+    for (const auto& group : content.conditionalArt)
+        writer.bytes(group.data(), group.size());
+}
+
+bool readContentCompatibility(netwire::Reader& reader, NetContentCompatibility& content)
+{
+    if (!reader.bytes(content.gameplay.data(), content.gameplay.size()))
+        return false;
+    for (auto& group : content.conditionalArt)
+        if (!reader.bytes(group.data(), group.size()))
+            return false;
+    return true;
+}
+
+uint8_t differentArtGroups(const NetContentCompatibility& a, const NetContentCompatibility& b)
+{
+    uint8_t different = 0;
+    for (size_t group = 0; group < a.conditionalArt.size(); ++group)
+        if (a.conditionalArt[group] != b.conditionalArt[group])
+            different |= 1u << group;
+    return different;
+}
+
+uint8_t compatibleServerArtGroups()
+{
+    return netContentUsesStockArtRules() ? netMapCompatibleArtGroups(gGameOptions.zLevelName, gGameOptions.uMapCRC) : 0;
+}
+
+bool isArtworkOrEpisode(const netassets::Asset& asset)
+{
+    return asset.key == "ini:episode" || asset.key.compare(0, 4, "art:") == 0;
+}
+
+void collectCosmeticDifferences(const std::vector<netassets::Asset>& required, std::vector<netassets::Issue>& issues)
+{
+    issues.erase(std::remove_if(issues.begin(), issues.end(), [](const netassets::Issue& issue) {
+        return issue.kind != netassets::NotLoaded && netContentKnownEquivalent(&issue.required,
+            issue.kind == netassets::Missing ? nullptr : &issue.local);
+    }), issues.end());
+    for (const auto& asset : netContentManifest())
+    {
+        if (!isArtworkOrEpisode(asset) || netContentKnownEquivalent(nullptr, &asset))
+            continue;
+        const auto present = std::find_if(required.begin(), required.end(), [&](const netassets::Asset& other) {
+            return asset.key == other.key;
+        });
+        if (present == required.end())
+            issues.push_back({asset, netassets::Extra, {}});
+    }
+}
+
+bool completeContentCheck(uint32_t fingerprint, unsigned assetCount)
+{
+    netwire::Writer writer;
+    writer.u32(fingerprint);
+    if (fingerprint != contentCRC)
+        writeContentCompatibility(writer, netContentCompatibility());
+    if (!sendTo(serverPeer, netwire::ContentReady, writer.data))
+    {
+        failContentCheck({}, "The server disconnected during the mod check. Reconnect to try again.");
+        return false;
+    }
+    clientContentChecked = true;
+    LOG_F(INFO, "NET content verified assets=%u", assetCount);
+    return true;
+}
+
+void resolveContentPrompt(bool proceed)
+{
+    if (!clientContentPrompt)
+        return;
+    clientContentPrompt = false;
+    if (proceed)
+        completeContentCheck(clientContentOffer, clientContentAssetCount);
+    else
+        netDisconnect();
+}
+
 bool activateClientAddon(std::string const& directory)
 {
     std::vector<std::string> arguments;
@@ -1791,7 +2012,7 @@ bool requestAddonWindow()
         if (!clientAddonCache.finishFile(clientAddonFile, error)) { failAddonDownload(error); return false; }
     }
     netwire::Writer writer;
-    writer.text(clientAddonId, 32);
+    writer.text(clientAddonTransferId, 32);
     writer.u32(uint32_t(clientAddonFile));
     writer.u32(clientAddonNext);
     clientAddonWindowEnd = uint32_t(std::min(clientAddonProfile.files[clientAddonFile].size,
@@ -1804,7 +2025,36 @@ bool requestAddonWindow()
     return true;
 }
 #endif
-bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
+struct SnapshotHeader
+{
+    uint32_t tick, id, baseline, ack[kMaxPlayers] = {};
+    uint16_t mask;
+    uint32_t length;
+};
+bool readSnapshotHeader(netwire::Reader &r, bool legacyReplay, SnapshotHeader &snapshot)
+{
+    snapshot.tick = r.u32();
+    snapshot.id = r.u32();
+    snapshot.baseline = r.u32();
+    int const playerCount = legacyReplay ? kLegacyBloodPlayers : kMaxPlayers;
+    for (int p = 0; p < playerCount; ++p) snapshot.ack[p] = r.u32();
+    snapshot.mask = legacyReplay ? r.u8() : r.u16();
+    snapshot.length = r.u32();
+    return r.ok && snapshot.id && snapshot.length == r.size - r.pos;
+}
+bool readCheckpointSnapshot(const Bytes &packet, const netwire::Header &welcome, uint32_t tick, int slot, Bytes &packed)
+{
+    netwire::Header h;
+    netwire::Reader r(nullptr, 0);
+    SnapshotHeader snapshot;
+    if (!netwire::decode(packet.data(), packet.size(), h, r) || h.type != netwire::Snapshot
+        || h.session != welcome.session || h.generation != welcome.generation
+        || !readSnapshotHeader(r, false, snapshot) || snapshot.tick != tick || snapshot.baseline || !(snapshot.mask & (1u << slot)))
+        return false;
+    packed.assign(r.data + r.pos, r.data + r.size);
+    return true;
+}
+bool acceptClientPacket(const uint8_t *data, size_t size, bool replay, const Bytes *checkpointSnapshot = nullptr)
 {
     if (!replay && netcompat::isServerInfo(data, size))
     {
@@ -1838,9 +2088,10 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
     }
     netwire::Header h;
     netwire::Reader r(nullptr, 0);
-    const bool legacyReplay = replay && replayInfo.protocolVersion == netwire::LegacyDemoVersion;
+    const uint32_t protocol = replay ? replayInfo.protocolVersion : netwire::Version;
+    const bool legacyReplay = protocol == netwire::LegacyDemoVersion;
     const int playerCount = legacyReplay ? kLegacyBloodPlayers : kMaxPlayers;
-    if (!netwire::decode(data, size, h, r, legacyReplay ? netwire::LegacyDemoVersion : netwire::Version))
+    if (!netwire::decode(data, size, h, r, protocol) || (checkpointSnapshot && h.type != netwire::Welcome))
     {
         malformedMessages++;
         return false;
@@ -1861,13 +2112,16 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         session = h.session;
         clientAddonReceived = true;
         clientAddonId = netaddon::identity(clientAddonProfile);
+        clientAddonTransferId = netaddon::transferIdentity(clientAddonProfile);
         LOG_F(INFO, "NET addon profile received name=%s files=%u profile=%s", clientAddonProfile.name.c_str(),
               unsigned(clientAddonProfile.files.size()), clientAddonId.c_str());
         if (addonProfileError.empty() && clientAddonId == netaddon::identity(netAddonProfile()))
         {
             netwire::Writer writer;
-            writer.text(clientAddonId, 32);
+            writer.text(clientAddonTransferId, 32);
             writer.u32(contentCRC);
+            if (fingerprint != contentCRC)
+                writer.u32(kCompatibleContentOffer);
             if (!sendTo(serverPeer, netwire::AddonReady, writer.data))
             {
                 failAddonDownload("The server disconnected during addon negotiation.");
@@ -1911,7 +2165,7 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         std::string id = r.text(32);
         uint32_t index = r.u32(), offset = r.u32(), length = r.u32();
         std::string error;
-        if (!r.ok || id != clientAddonId || index != clientAddonFile || offset != clientAddonNext ||
+        if (!r.ok || id != clientAddonTransferId || index != clientAddonFile || offset != clientAddonNext ||
             !length || length > netaddon::ChunkBytes || length != r.size - r.pos ||
             uint64_t(offset) + length > clientAddonWindowEnd ||
             !clientAddonCache.write(index, offset, r.data + r.pos, length, error))
@@ -1937,9 +2191,21 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
     {
         // Content is checked before a map, snapshot, or download can start.
         // This control exchange is deliberately excluded from packet demos.
-        if (replay || !clientAddonReady || clientContentChecked || (session && session != h.session))
+        if (replay || !clientAddonReady || clientContentChecked || clientContentPrompt || session != h.session)
             return false;
+#ifndef NETCODE_DISABLE
         uint32_t fingerprint = r.u32();
+        auto prefix = r;
+        const bool compatibleOffer = prefix.u32() == kCompatibleContentOffer;
+        NetContentCompatibility offered = {};
+        uint8_t allowedArtGroups = 0;
+        if (compatibleOffer)
+        {
+            r = prefix;
+            allowedArtGroups = r.u8();
+            if (fingerprint == contentCRC || !readContentCompatibility(r, offered))
+                r.ok = false;
+        }
         std::vector<netassets::Asset> required;
         std::string error;
         if (!h.session || !netassets::decodeManifest(r, required, error))
@@ -1951,6 +2217,30 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         auto issues = netContentDifferences(required);
         LOG_F(INFO, "NET content check local=%08x remote=%08x assets=%u issues=%u", contentCRC, fingerprint,
               unsigned(required.size()), unsigned(issues.size()));
+        const bool hasRequiredDifference = std::any_of(issues.begin(), issues.end(), [](const netassets::Issue& issue) {
+            return !isArtworkOrEpisode(issue.required);
+        });
+        if (compatibleOffer && !hasRequiredDifference && offered.gameplay == netContentCompatibility().gameplay)
+        {
+            const auto different = differentArtGroups(offered, netContentCompatibility());
+            if (different && (!netContentUsesStockArtRules() || (different & ~allowedArtGroups)))
+            {
+                failContentCheck(std::move(issues), kIncompatibleMapArtwork);
+                return false;
+            }
+            clientDifferentArtGroups = different;
+            collectCosmeticDifferences(required, issues);
+            if (issues.empty())
+            {
+                LOG_F(INFO, "NET compatible edition data local=%08x remote=%08x", contentCRC, fingerprint);
+                return completeContentCheck(fingerprint, unsigned(required.size()));
+            }
+            clientContentPrompt = true;
+            clientContentOffer = fingerprint;
+            clientContentAssetCount = unsigned(required.size());
+            netContentReportPrompt(std::move(issues), "Game files differ. Multiplayer gameplay is compatible.", resolveContentPrompt);
+            return true;
+        }
         if (!issues.empty())
         {
             failContentCheck(std::move(issues), "Required mod assets are missing, different, or not loaded. Install and select the server's mod, then restart.");
@@ -1962,18 +2252,7 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
             failContentCheck({}, "The listed server files match, but effective game definitions differ. Check extra overrides, mod selection and load order, then restart.");
             return false;
         }
-#ifndef NETCODE_DISABLE
-        session = h.session;
-        netwire::Writer w;
-        w.u32(fingerprint);
-        if (!sendTo(serverPeer, netwire::ContentReady, w.data))
-        {
-            failContentCheck({}, "The server disconnected during the mod check. Reconnect to try again.");
-            return false;
-        }
-        clientContentChecked = true;
-        LOG_F(INFO, "NET content verified assets=%u", unsigned(required.size()));
-        return true;
+        return completeContentCheck(fingerprint, unsigned(required.size()));
 #else
         return false;
 #endif
@@ -1994,12 +2273,16 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         }
         int      slot           = int(r.u32());
         uint32_t slotGeneration = r.u32(), crc = r.u32(), fingerprint = r.u32(), length = r.u32();
+        uint32_t const checkpointTick = checkpointSnapshot ? r.u32() : 0;
         if (fingerprint != contentCRC)
         {
             LOG_F(ERROR, "NET game content mismatch local=%08x remote=%08x", contentCRC, fingerprint);
             return false;
         }
-        if (!r.ok || slot < 0 || slot >= playerCount || length > r.size - r.pos || r.size - r.pos - length != netwire::ServerRulesBytes)
+        const bool legacyRules = protocol != netwire::Version;
+        auto const rulesBytes = legacyRules ? netwire::LegacyServerRulesBytes : netwire::ServerRulesBytes;
+        if (!r.ok || slot < 0 || slot >= playerCount || length > r.size - r.pos || r.size - r.pos - length != rulesBytes
+            || (checkpointSnapshot && (length || legacyRules)))
         {
             malformedMessages++;
             return false;
@@ -2010,7 +2293,9 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         netwire::ServerRules rules;
         GAMEOPTIONS options = {};
         uint16_t    mask    = 0;
-        if (!netwire::readServerRules(r, rules) || !r.end() || !netSnapshotUnpack(packed, nullptr, canonical, error)
+        if (!netwire::readServerRules(r, rules, legacyRules) || !r.end()
+            || (checkpointSnapshot && !readCheckpointSnapshot(*checkpointSnapshot, h, checkpointTick, slot, packed))
+            || !netSnapshotUnpack(packed, nullptr, canonical, error)
             || !netSnapshotGetOptions(canonical, options, mask, error, legacyReplay))
         {
             LOG_F(ERROR, "NET invalid bootstrap: %s", error.c_str());
@@ -2024,7 +2309,7 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         }
         if (replay && replayFirstWelcome)
         {
-            if (replayInfo.mapCrc != crc || replayInfo.localSlot != slot)
+            if (!checkpointSnapshot && (replayInfo.mapCrc != crc || replayInfo.localSlot != slot))
             {
                 LOG_F(ERROR, "NET demo metadata does not match bootstrap");
                 return false;
@@ -2038,11 +2323,12 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         clientSlotGeneration = slotGeneration;
         clientMapCRC         = crc;
         clientServerRules    = rules;
+        if (!rules.allowAutoAimOverride) clientAutoAimOverride = -1;
         clientVote = {};
         clientVoteOptions = {};
         scoreboard = {};
         intermission = {};
-        clientVoteReceived = timerGetTicks();
+        clientVoteReceived = presentationClock();
         std::fill(std::begin(clientReceived), std::end(clientReceived), 0);
         clientReceived[h.type] = h.sequence;
         myconnectindex         = slot;
@@ -2057,6 +2343,7 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         commandSequence     = 0;
         commandHistory.clear();
         snapshotCache.clear();
+        recordingBaseline.id = 0;
         netPredictReset();
         netEventsReset();
         netMapClear();
@@ -2102,6 +2389,8 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
             LOG_F(ERROR, "NET rejected: %s", reason.c_str());
             if (!replay && netpassword::isRejection(reason))
                 failClientPassword(reason);
+            else if (!replay && reason == kIncompatibleMapArtwork)
+                failContentCheck({}, reason);
             else if (!replay && !clientContentChecked && reason == "Invalid client profile")
                 failContentCheck({}, "The server rejected the join format. Update the server and client to compatible versions with mod asset checking.");
             else if (!replay && clientAddonReceived && !clientContentChecked)
@@ -2154,11 +2443,9 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
     {
         if (!clientLoaded)
             return false;
-        uint32_t tick = r.u32(), id = r.u32(), baseline = r.u32(), ack[kMaxPlayers] = {};
-        for (int p = 0; p < playerCount; ++p) ack[p] = r.u32();
-        uint16_t mask   = legacyReplay ? r.u8() : r.u16();
-        uint32_t length = r.u32();
-        if (!r.ok || !(mask & (1u << myconnectindex)) || !id || length != r.size - r.pos)
+        SnapshotHeader snapshot;
+        auto const &[tick, id, baseline, ack, mask, length] = snapshot;
+        if (!readSnapshotHeader(r, legacyReplay, snapshot) || !(mask & (1u << myconnectindex)))
         {
             malformedMessages++;
             return false;
@@ -2231,28 +2518,18 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
 #else
         int ping = 0;
 #endif
-        netLagometerSnapshot(ping, previous ? int(id - previous - 1) : 0);
-        netLagometerDisconnect(false);
-        // Packet demos store independent full snapshots, including ones received as deltas.
-        Bytes fullPacked;
-        bool  delta = false;
-        if (!replay && netSnapshotPack(canonical, nullptr, fullPacked, delta, error))
+        netLagometerSnapshot(ping, previous ? int(id - previous - 1) : 0, false, tick, kTicsPerSec);
+        if (!replay)
         {
-            netwire::Writer w;
-            w.u32(tick);
-            w.u32(id);
-            w.u32(0);
-            for (auto a : ack) w.u32(a);
-            w.u16(mask);
-            w.u32(fullPacked.size());
-            w.bytes(fullPacked.data(), fullPacked.size());
-            lastRecordedSnapshot = netwire::encode(h, w.data);
+            lastClientSnapshot.header = h;
+            lastClientSnapshot.mask = mask;
+            std::copy(std::begin(ack), std::end(ack), std::begin(lastClientSnapshot.ack));
             if (netDemoIsRecording())
-                netDemoRecordPacket(tick, lastRecordedSnapshot);
+                recordClientSnapshot(canonical);
         }
         if (initial || id % 30 == 0)
-            LOG_F(INFO, "NET client slot=%d snapshot=%u tick=%u ack=%u baseline=%u hash=%08x", myconnectindex, id, tick, ack[myconnectindex], baseline,
-                  netSnapshotHash(canonical));
+            VLOG_F(LOG_DEBUG, "NET client slot=%d snapshot=%u tick=%u ack=%u baseline=%u hash=%08x", myconnectindex, id, tick,
+                   ack[myconnectindex], baseline, netSnapshotHash(canonical));
         return true;
     }
     bool syntheticBaseline = replay && (h.type == netwire::Event || h.type == netwire::VoteStatus || h.type == netwire::VoteOptions
@@ -2268,7 +2545,7 @@ bool acceptClientPacket(const uint8_t *data, size_t size, bool replay)
         if (!netintermission::readState(r, state)) { malformedMessages++; return false; }
         bool const starting = state.active && !intermission.active;
         intermission = std::move(state);
-        intermissionReceived = timerGetTicks();
+        intermissionReceived = presentationClock();
         if (starting)
         {
             commandHistory.clear();
@@ -2464,7 +2741,7 @@ void serverReceive(ENetPeer *peer, const uint8_t *data, size_t size)
         if (!c.authenticated || !c.addonOffered || c.addonReady || c.admitted || h.session != session) return;
         std::string id = r.text(32);
         uint32_t index = r.u32(), offset = r.u32();
-        if (!r.end() || id != serverAddonId || index >= netAddonProfile().files.size())
+        if (!r.end() || id != serverAddonTransferId || index >= netAddonProfile().files.size())
         { ++malformedMessages; return; }
         auto const& files = netAddonProfile().files;
         // Only forward, bounded windows of advertised files are accessible.
@@ -2488,7 +2765,10 @@ void serverReceive(ENetPeer *peer, const uint8_t *data, size_t size)
         if (!c.authenticated || !c.addonOffered || c.addonReady || c.admitted || h.session != session) return;
         std::string id = r.text(32);
         uint32_t fingerprint = r.u32();
-        if (!r.end() || id != serverAddonId || fingerprint != c.contentFingerprint)
+        const bool extended = r.pos < r.size;
+        const bool compatible = extended && r.u32() == kCompatibleContentOffer;
+        if (!r.end() || id != serverAddonTransferId || fingerprint != c.contentFingerprint ||
+            (extended && (!compatible || fingerprint == contentCRC)))
         {
             sendReject(peer, "Invalid addon activation acknowledgement; reconnect with a compatible client");
             return;
@@ -2503,8 +2783,15 @@ void serverReceive(ENetPeer *peer, const uint8_t *data, size_t size)
         }
         netwire::Writer writer;
         writer.u32(contentCRC);
+        if (compatible)
+        {
+            writer.u32(kCompatibleContentOffer);
+            writer.u8(compatibleServerArtGroups());
+            writeContentCompatibility(writer, netContentCompatibility());
+        }
         writer.bytes(manifest.data(), manifest.size());
         c.addonReady = c.contentOffered = true;
+        c.compatibilityOffered = compatible;
         c.addonPending = false;
         if (!sendTo(peer, netwire::ContentManifest, writer.data))
             sendReject(peer, "Server could not send the mod asset manifest");
@@ -2517,10 +2804,23 @@ void serverReceive(ENetPeer *peer, const uint8_t *data, size_t size)
         if (!c.authenticated || !c.addonReady || !c.contentOffered || c.admitted || h.session != session)
             return;
         uint32_t fingerprint = r.u32();
-        if (!r.end() || fingerprint != contentCRC || c.contentFingerprint != contentCRC)
+        NetContentCompatibility offered = {};
+        bool matches = c.contentFingerprint == contentCRC;
+        if (c.compatibilityOffered)
+            matches = readContentCompatibility(r, offered) && offered.gameplay == netContentCompatibility().gameplay;
+        if (!r.end() || fingerprint != contentCRC || !matches)
         {
             sendReject(peer, "Game content mismatch; select the server's mod and restart");
             return;
+        }
+        if (c.compatibilityOffered)
+        {
+            c.differentArtGroups = differentArtGroups(offered, netContentCompatibility());
+            if (c.differentArtGroups && (c.differentArtGroups & ~compatibleServerArtGroups()))
+            {
+                sendReject(peer, kIncompatibleMapArtwork);
+                return;
+            }
         }
         c.admitted = true;
         initializeCoopLives(slot);
@@ -2580,6 +2880,18 @@ void serverReceive(ENetPeer *peer, const uint8_t *data, size_t size)
         if (!c.active && !c.joinOrder) c.joinOrder = ++nextJoinOrder;
         c.pendingReady = true;
         sendPublicEndpoint(peer);
+    }
+    else if (h.type == netwire::Profile)
+    {
+        if (!serverAllowsAutoAimOverride() || (!c.ready && !c.pendingReady)) return;
+        uint32_t generation;
+        int mode;
+        if (!netwire::readAutoAimOverride(r, generation, mode) || generation != c.generation)
+        {
+            ++malformedMessages;
+            return;
+        }
+        c.autoAimOverride = mode;
     }
     else if (h.type == netwire::CinematicDone)
     {
@@ -2734,6 +3046,32 @@ bool netIsClient()
 { return gNetMode == NETWORK_CLIENT || demoPlayback; }
 bool netIsDemoPlayback()
 { return demoPlayback; }
+int netLocalAutoAim()
+{
+    if (netIsServer()) return serverAutoAim();
+    if (netIsClient()) return gProfile[myconnectindex].nAutoAim;
+    return gAutoAim;
+}
+bool netCanOverrideAutoAim()
+{
+    return netIsClient() && !demoPlayback && clientSnapshotReady && clientTransportConnected
+        && clientServerRules.allowAutoAimOverride;
+}
+int netLocalAutoAimOverride()
+{
+    return clientAutoAimOverride;
+}
+bool netSetLocalAutoAimOverride(int mode)
+{
+#ifndef NETCODE_DISABLE
+    if (!netCanOverrideAutoAim() || mode < -1 || mode > 3 || !sendAutoAimOverride(mode)) return false;
+    clientAutoAimOverride = mode;
+    return true;
+#else
+    UNREFERENCED_PARAMETER(mode);
+    return false;
+#endif
+}
 bool netValidatePassword(const char* value, std::string& error)
 {
     if (!value)
@@ -2996,6 +3334,20 @@ bool netClientHasSnapshot()
 { return clientSnapshotReady; }
 const netscoreboard::State& netGetScoreboard()
 { return intermission.active ? intermission.scoreboard : scoreboard; }
+NetScoreboardLimits netGetScoreboardLimits()
+{
+    NetScoreboardLimits limits;
+    if (!netIsLive()) return limits;
+
+    auto const rules = netIsServer() ? serverRules() : clientServerRules;
+    limits.scoreLimit = rules.scoreLimit;
+    if (rules.timeLimitMinutes && !netIntermissionActive())
+    {
+        int const elapsedSeconds = std::max(0, gLevelTime) / kTicsPerSec;
+        limits.remainingSeconds = std::max(0, int(rules.timeLimitMinutes) * 60 - elapsedSeconds);
+    }
+    return limits;
+}
 bool netScoreboardRowIsLocal(const netscoreboard::Row& row)
 {
     if (myconnectindex < 0 || myconnectindex >= kMaxPlayers || row.slot != myconnectindex) return false;
@@ -3006,7 +3358,7 @@ bool netIntermissionActive()
 bool netIntermissionFinished()
 { return netIsServer() && intermission.active && timerGetTicks() - intermissionReceived >= netintermission::DurationMs; }
 int netIntermissionSecondsRemaining()
-{ return netintermission::secondsRemaining(intermission, timerGetTicks() - intermissionReceived); }
+{ return netintermission::secondsRemaining(intermission, presentationClock() - intermissionReceived); }
 void netBeginIntermission()
 {
     if (!netIsServer() || intermission.active) return;
@@ -3025,7 +3377,7 @@ void netBeginIntermission()
           gGameOptions.zLevelName, serverTick);
 }
 
-void netResetToSinglePlayer(void)
+void netResetToSinglePlayer(bool resetMenu)
 {
     serverPassword.clear();
     myconnectindex = connecthead = 0;
@@ -3036,7 +3388,8 @@ void netResetToSinglePlayer(void)
     gMe = gView = &gPlayer[0];
     gViewIndex  = 0;
     UpdateNetworkMenus();
-    gGameMenuMgr.Deactivate();
+    if (resetMenu)
+        gGameMenuMgr.Deactivate();
 }
 void netInitialize(bool bConsole)
 {
@@ -3057,11 +3410,11 @@ void netInitialize(bool bConsole)
     contentCRC         = netContentCRC();
     addonProfileError.clear();
     serverAddonManifest.clear();
-    serverAddonId.clear();
+    serverAddonTransferId.clear();
     if (mode != NETWORK_NONE && netAddonFinalize(addonProfileError))
     {
         if (netaddon::encode(netAddonProfile(), serverAddonManifest, addonProfileError))
-            serverAddonId = netaddon::identity(netAddonProfile());
+            serverAddonTransferId = netaddon::transferIdentity(netAddonProfile());
     }
     netResetState();
     netLagReset();
@@ -3168,6 +3521,7 @@ void netDeinitialize(void)
     netStopPacketRecording();
     netDemoStopPlayback();
     demoPlayback = false;
+    packetDemo = {};
     serverInTick = false;
     nextJoinOrder = 0;
     scoreboard = {};
@@ -3178,6 +3532,8 @@ void netDeinitialize(void)
     restoreClientLevels();
     coopReconnects.clear();
     listenCoopLives = 0;
+    listenAutoAim = 0;
+    listenAllowAutoAimOverride = false;
     netMapClear();
     Bytes().swap(serverMapBytes);
     Bytes().swap(clientMapBytes);
@@ -3185,9 +3541,14 @@ void netDeinitialize(void)
     clientMapSize = 0;
     mapDownloadError.clear();
     clientContentChecked = false;
+    clientContentPrompt = false;
+    clientContentOffer = 0;
+    clientContentAssetCount = 0;
+    clientDifferentArtGroups = 0;
     clientAddonReceived = clientAddonReady = clientDownloadingAddon = false;
     clientAddonProfile = {};
     clientAddonId.clear();
+    clientAddonTransferId.clear();
     clientAddonCache.cancel();
     clientAddonFile = clientAddonNext = clientAddonWindowEnd = clientAddonProgressTime = 0;
     clientAddonBytes = clientAddonTotal = 0;
@@ -3195,6 +3556,7 @@ void netDeinitialize(void)
     clientVersionError.clear();
     clientPasswordError.clear();
     clientServerRules = {};
+    clientAutoAimOverride = -1;
     mapVote.cancel();
     voteState = netwire::VoteState::Idle;
     voteId = voteCaller = voteHeartbeat = 0;
@@ -3244,16 +3606,28 @@ void netDeinitialize(void)
     netEventsReset();
     netLagReset();
 }
-void netDisconnect()
+static void disconnectSession(bool resetMenu)
 {
+    bool const leavingClientMap = gNetMode == NETWORK_CLIENT && mapGeneration != 0;
     netStopPacketRecording();
     netDemoStopPlayback();
     demoPlayback = false;
     netDeinitialize();
-    netResetToSinglePlayer();
+    if (leavingClientMap)
+    {
+        if (gGameStarted)
+            EndLevel();
+        sndStopSong();
+        gStartNewGame = false;
+    }
+    netResetToSinglePlayer(resetMenu);
     gGameStarted = false;
     ready2send   = false;
     discordPresencePump();
+}
+void netDisconnect()
+{
+    disconnectSession(true);
 }
 void netUpdate(void)
 {
@@ -3393,6 +3767,130 @@ void faketimerhandler(void)
 { netUpdate(); }
 void netGetPackets(void)
 { netUpdate(); }
+static bool beginPacketPlayback(const char *path, std::string &error, uint64_t *duration = nullptr);
+
+static bool startPacketDemoCheckpoint(uint64_t position)
+{
+    Bytes welcome;
+    uint64_t elapsed;
+    if (!netDemoSeekToCheckpoint(position)
+        || !netDemoNextPacketAtTick(position, welcome, elapsed) || elapsed != position
+        || !netDemoNextPacketAtTick(position, packetDemo.checkpointSnapshot, elapsed) || elapsed != position)
+        return false;
+
+    // Load the checkpoint's map before applying its full snapshot.
+    packetDemo.state.position = position;
+    if (!acceptClientPacket(welcome.data(), welcome.size(), true, &packetDemo.checkpointSnapshot) || replayFirstWelcome)
+        return false;
+    packetDemo.loadingMap = gStartNewGame;
+    return true;
+}
+
+static void pumpPacketDemo()
+{
+    if (gStartNewGame)
+        return;
+    bool const skipAhead = packetDemo.state.seeking && !replayFirstWelcome
+        && netDemoCheckpointPosition(packetDemo.seekTarget) > packetDemo.state.position;
+    if (packetDemo.rewind || skipAhead)
+    {
+        PacketDemoControl previous = std::move(packetDemo);
+        disconnectSession(false);
+        packetDemo.state.active = true;
+        std::string error;
+        uint64_t duration = 0;
+        if (!beginPacketPlayback(previous.path.c_str(), error, &duration))
+        {
+            failPacketDemo(std::move(error));
+            return;
+        }
+        packetDemo.state.seeking = true;
+        packetDemo.state.duration = duration;
+        packetDemo.state.tickRate = replayInfo.tickRate;
+        packetDemo.state.paused = previous.state.paused;
+        packetDemo.state.speed = previous.state.speed;
+        packetDemo.seekTarget = std::min(previous.seekTarget, duration);
+        packetDemo.path = std::move(previous.path);
+        if (uint64_t const position = netDemoCheckpointPosition(packetDemo.seekTarget))
+        {
+            if (!startPacketDemoCheckpoint(position) && packetDemo.state.active)
+                failPacketDemo(netDemoLastError().empty() ? "Packet demo contains an invalid checkpoint" : netDemoLastError());
+            return;
+        }
+    }
+
+    auto &state = packetDemo.state;
+    if (packetDemo.finished && !state.seeking)
+        return;
+
+    double const now = timerGetFractionalTicks();
+    if (packetDemo.loadingMap)
+    {
+        // Disk I/O and precaching are outside the recorded clock.
+        packetDemo.progress = double(state.position);
+        packetDemo.loadingMap = false;
+    }
+    else if (!state.paused && !state.seeking)
+        packetDemo.progress += std::max(0., now - packetDemo.lastClock) * state.speed * state.tickRate / 1000.;
+    packetDemo.lastClock = now;
+    uint64_t const position = packetDemo.progress >= double(state.duration) ? state.duration : uint64_t(packetDemo.progress);
+    uint64_t const target = state.seeking ? packetDemo.seekTarget : position;
+
+    Bytes packet;
+    for (unsigned budget = 128; budget; --budget)
+    {
+        uint64_t elapsed = state.position;
+        if (!packetDemo.checkpointSnapshot.empty())
+        {
+            packet.clear();
+            packet.swap(packetDemo.checkpointSnapshot);
+        }
+        else if (!netDemoNextPacketAtTick(target, packet, elapsed))
+        {
+            if (!netDemoIsPlaying() && !packetDemo.finished)
+            {
+                if (!netDemoLastError().empty())
+                {
+                    failPacketDemo(netDemoLastError());
+                    return;
+                }
+                if (!clientSnapshotReady)
+                {
+                    failPacketDemo("Packet demo does not contain a playable snapshot for this map");
+                    return;
+                }
+                packetDemo.finished = state.paused = true;
+                LOG_F(INFO, "NET demo playback completed");
+            }
+            state.position = target;
+            if (state.seeking)
+            {
+                packetDemo.progress = double(target);
+                packetDemo.lastClock = timerGetFractionalTicks();
+                state.seeking = false;
+            }
+            return;
+        }
+
+        state.position = elapsed;
+        if (!netDemoReplayPacket(packet.data(), packet.size()) || replayFirstWelcome)
+        {
+            // A map lookup failure can already have reset the viewer session.
+            if (state.active)
+                failPacketDemo(replayFirstWelcome ? "Packet demo does not begin with a valid Welcome message"
+                                                  : "Packet demo contains an invalid protocol packet");
+            return;
+        }
+        if (gStartNewGame)
+        {
+            packetDemo.loadingMap = true;
+            return;
+        }
+        if (state.seeking && timerGetFractionalTicks() - now >= 8.)
+            return;
+    }
+}
+
 void netClientPump()
 {
     bool wasRecording = netDemoIsRecording();
@@ -3409,7 +3907,9 @@ void netClientPump()
         failMapDownload(mapDownloadDisconnected ? "Server disconnected during map transfer" : "Map transfer timed out");
         return;
     }
-    if (demoPlayback)
+    if (packetDemo.state.active)
+        pumpPacketDemo();
+    else if (demoPlayback)
     {
         Bytes    packet;
         uint32_t tick;
@@ -3446,6 +3946,22 @@ void netClientPump()
             acceptClientPacket(data.data(), data.size(), false);
             if (gStartNewGame)
                 break;
+        }
+        if (clientContentPrompt && !clientTransportConnected)
+            failContentCheck({}, "The server disconnected during the mod check. Reconnect to try again.");
+        if (gNetMode == NETWORK_CLIENT && mapGeneration && !clientTransportConnected)
+        {
+            // A disconnect event can arrive during level loading. Wait for the
+            // main-loop pump so loading cannot start another song after teardown.
+            disconnectSession(true);
+            if (!gDedicated)
+                gGameMenuMgr.Push(&menuMain, -1);
+            return;
+        }
+        if (clientTransportConnected)
+        {
+            bool const expectingSnapshots = clientSnapshotReady && !gStartNewGame && !netIntermissionActive() && !netCinematicActive();
+            netLagometerSnapshotAge(expectingSnapshots ? timerGetTicks() - lastSnapshotTime : 0);
         }
     }
     if (wasRecording && !netDemoIsRecording() && !netDemoLastError().empty())
@@ -3702,7 +4218,10 @@ void netOnLevelStarted()
         if (clientMapCRC != gGameOptions.uMapCRC)
         {
             LOG_F(ERROR, "NET local map CRC mismatch expected=%08x actual=%08x", clientMapCRC, gGameOptions.uMapCRC);
-            netDisconnect();
+            if (packetDemo.state.active)
+                failPacketDemo("The local map does not match the packet demo");
+            else
+                netDisconnect();
             return;
         }
         clientLoaded = true;
@@ -3715,6 +4234,9 @@ void netOnLevelStarted()
             w.u32(clientSlotGeneration);
             w.u32(gGameOptions.uMapCRC);
             sendTo(serverPeer, netwire::Ready, w.data);
+            // Resend the session preference after changing maps, including a
+            // reset request that may have crossed the map bootstrap in flight.
+            if (clientServerRules.allowAutoAimOverride) sendAutoAimOverride(clientAutoAimOverride);
         }
 #endif
         LOG_F(INFO, "NET client map loaded slot=%d generation=%u", myconnectindex, mapGeneration);
@@ -3849,7 +4371,7 @@ void netServerEndTick()
     if (gStartNewGame)
         return;
     if (serverTick % 30 == 0)
-        LOG_F(INFO, "NET server_tick=%u players=%d snapshots=%u", serverTick, numplayers, snapshotId);
+        VLOG_F(LOG_DEBUG, "NET server_tick=%u players=%d snapshots=%u", serverTick, numplayers, snapshotId);
     snapshotBudget += ClipRange(gNetSnapshotRate, 1, 30);
     if (lastSnapshotTick && snapshotBudget < 30)
         return;
@@ -3874,7 +4396,7 @@ void netServerEndTick()
                 continue;
             if (!base)
                 c.fullSnapshotTime = timerGetTicks();
-            Bytes body = snapshotBody(state, id, c.snapshotAck, base);
+            Bytes body = serverSnapshotBody(state, id, c.snapshotAck, base);
             if (!body.empty())
             {
                 sendTo(c.peer, netwire::Snapshot, body, !base);
@@ -3895,7 +4417,7 @@ void netServerEndTick()
         }
 #endif
     if (id == 1 || id % 30 == 0)
-        LOG_F(INFO, "NET server snapshot=%u tick=%u hash=%08x bytes=%u", id, serverTick, netSnapshotHash(state), unsigned(state.size()));
+        VLOG_F(LOG_DEBUG, "NET server snapshot=%u tick=%u hash=%08x bytes=%u", id, serverTick, netSnapshotHash(state), unsigned(state.size()));
     cacheSnapshot(id, state);
     if (netDemoIsRecording() && !recordServerSnapshot(state, id))
         LOG_F(ERROR, "NET server packet recording failed: %s", netDemoLastError().c_str());
@@ -3972,7 +4494,7 @@ void netPrepareCurrentMapSettings()
     netServerApplySettings();
     configureStart(gGameOptions);
 }
-void netBroadcastNewGame(int coopLives)
+void netBroadcastNewGame(int coopLives, int autoAim, bool allowAutoAimOverride)
 {
     if (!netIsServer())
         return;
@@ -3984,6 +4506,10 @@ void netBroadcastNewGame(int coopLives)
         return;
     }
     listenCoopLives = ClipRange(coopLives, 0, 255);
+    listenAutoAim = ClipRange(autoAim, 0, 2);
+    listenAllowAutoAimOverride = allowAutoAimOverride;
+    if (!allowAutoAimOverride)
+        for (auto& client : slots) client.autoAimOverride = -1;
     gGameOptions.nGameType   = settings.gameType;
     gGameOptions.nEpisode    = settings.episodeId;
     gGameOptions.nLevel      = settings.levelId;
@@ -4020,7 +4546,7 @@ void netBroadcastPlayerInfo(int p)
         scoreboardDirty = true;
     }
     if (!netIsClient())
-        gProfile[p].nAutoAim = netIsServer() ? serverAutoAim() : gAutoAim;
+        gProfile[p].nAutoAim = netIsServer() ? serverPlayerAutoAim(p) : gAutoAim;
     gProfile[p].nWeaponSwitch = gWeaponSwitch;
     if (!netIsClient())
         gProfile[p].skill = netIsServer() ? serverPlayerSkill() : gSkill;
@@ -4119,7 +4645,7 @@ netwire::VoteStatusPayload displayedVote()
 {
     if (netIsServer()) return voteStatus(myconnectindex);
     auto status = clientVote;
-    uint32_t const elapsed = timerGetTicks() - clientVoteReceived;
+    uint32_t const elapsed = presentationClock() - clientVoteReceived;
     status.remainingMs -= std::min(elapsed, status.remainingMs);
     status.cooldownMs -= std::min(elapsed, status.cooldownMs);
     return status;
@@ -4227,6 +4753,10 @@ int netDrawMapVote(int y)
 }
 void netPrintStatus()
 {
+    auto const& demo = packetDemo.state;
+    if (demo.active)
+        LOG_F(INFO, "NET demo position=%" PRIu64 " duration=%" PRIu64 " paused=%d seeking=%d speed=%g",
+              demo.position, demo.duration, int(demo.paused), int(demo.seeking), demo.speed);
     auto const& scene = netIsServer() ? serverCinematic : clientCinematic;
     LOG_F(INFO, "NET cinematic status id=%u state=%s kind=%s participants=%u done=%u remaining=%d local=%s",
           scene.id, scene.active ? "active" : "end", cinematicKind(scene.descriptor.kind), unsigned(scene.participants),
@@ -4281,8 +4811,8 @@ void netPrintStatus()
     if (netIsLive())
     {
         auto const rules = netIsServer() ? serverRules() : clientServerRules;
-        LOG_F(INFO, "NET rules gametype=%d timelimit=%u scorelimit=%u maxplayers=%u autoaim=%u weaponsstay=%d difficulty=%d losekeys=%d episode=%d level=%d rotation_index=%u rotation_count=%u mapvote=%u friendly_fire=%d holster_weapon=%d chase_view=%d coop_lives=%d weapon_mode=%d item_mode=%d monster_mode=%d",
-              int(gGameOptions.nGameType), rules.timeLimitMinutes, rules.scoreLimit, rules.maxPlayers, rules.autoAim,
+        LOG_F(INFO, "NET rules gametype=%d timelimit=%u scorelimit=%u maxplayers=%u autoaim=%u autoaim_override=%u weaponsstay=%d difficulty=%d losekeys=%d episode=%d level=%d rotation_index=%u rotation_count=%u mapvote=%u friendly_fire=%d holster_weapon=%d chase_view=%d coop_lives=%d weapon_mode=%d item_mode=%d monster_mode=%d",
+              int(gGameOptions.nGameType), rules.timeLimitMinutes, rules.scoreLimit, rules.maxPlayers, rules.autoAim, rules.allowAutoAimOverride,
               int(gGameOptions.nWeaponSettings == 1), int(gGameOptions.nDifficulty), int(gGameOptions.bPlayerKeys == LOSTONDEATH),
               gGameOptions.nEpisode + 1, gGameOptions.nLevel + 1, rules.rotationIndex, rules.rotationCount, rules.mapVoteEnabled,
               int(gGameOptions.bFriendlyFire), int(netAllowHolsterWeapon()), int(netAllowChaseView()), netCoopLifeLimit(),
@@ -4299,6 +4829,13 @@ void netPrintStatus()
               host->totalReceivedPackets, host->totalReceivedData);
 #endif
 }
+static constexpr char kPacketDemoExtension[] = ".nbpk";
+
+bool netIsPacketDemoExtension(const char *extension)
+{
+    return extension && (!Bstrcasecmp(extension, kPacketDemoExtension) || !Bstrcasecmp(extension, ".nbpd"));
+}
+
 bool netStartPacketRecording(const char *path)
 {
     if (demoPlayback || (!netIsServer() && (!netIsClient() || !clientSnapshotReady)))
@@ -4319,12 +4856,18 @@ bool netStartPacketRecording(const char *path)
     info.tickRate        = 30;
     info.localSlot       = recordSlot;
     info.mapName         = gGameOptions.zLevelName;
+
+    std::string recordingPath = path ? path : "";
+    if (!recordingPath.empty() && recordingPath.back() != '/' && recordingPath.back() != '\\'
+        && !netIsPacketDemoExtension(Bstrrchr(recordingPath.c_str(), '.')))
+        recordingPath += kPacketDemoExtension;
     std::string error;
-    if (!netDemoStartRecording(path, info, error))
+    if (!netDemoStartRecording(recordingPath.c_str(), info, error))
     {
         LOG_F(ERROR, "NET demo: %s", error.c_str());
         return false;
     }
+    recordingBaseline = {};
     if (netIsServer())
     {
         Bytes state;
@@ -4339,38 +4882,33 @@ bool netStartPacketRecording(const char *path)
         recordResetClock   = false;
         return recordServerSnapshot(state, snapshotId);
     }
-    if (!netDemoRecordPacket(serverTick, lastWelcome) || !netDemoRecordPacket(serverTick, lastRecordedSnapshot))
+    const Bytes *state = findSnapshot(clientSnapshot);
+    if (!state || !netDemoRecordPacket(serverTick, lastWelcome) || !recordClientSnapshot(*state))
         return false;
-    return recordLoopBaseline() && recordVoteBaseline() && recordScoreboardBaseline() && recordIntermissionBaseline();
+    return recordPresentationBaseline();
 }
 
 void netStopPacketRecording()
 {
     bool wasRecording = netDemoIsRecording();
     netDemoStopRecording();
+    recordingBaseline = {};
     if (wasRecording && !netDemoLastError().empty())
         LOG_F(ERROR, "NET demo recording failed: %s", netDemoLastError().c_str());
 }
-bool netStartPacketPlayback(const char *path)
+static bool beginPacketPlayback(const char *path, std::string &error, uint64_t *duration)
 {
-    if (gDemo.at1)
-        gDemo.StopPlayback();
-    if (gDemo.at0)
-        gDemo.Close();
-    netDisconnect();
     NetDemoInfo info;
-    std::string error;
-    if (!netDemoStartPlayback(path, info, error))
-    {
-        LOG_F(ERROR, "NET demo: %s", error.c_str());
+    if (!netDemoStartPlayback(path, info, error, duration))
         return false;
-    }
     contentCRC = netContentCRC();
-    if ((info.protocolVersion != netwire::Version && info.protocolVersion != netwire::LegacyDemoVersion)
+    if ((info.protocolVersion != netwire::Version && info.protocolVersion != netwire::PreviousDemoVersion
+         && info.protocolVersion != netwire::LegacyDemoVersion)
         || info.tickRate != 30 || info.contentCrc != contentCRC)
     {
-        LOG_F(ERROR, "NET unsupported packet demo protocol/tick rate");
         netDemoStopPlayback();
+        error = duration && info.contentCrc != contentCRC ? "Packet demo requires different game content"
+                                                         : "Unsupported packet demo protocol or tick rate";
         return false;
     }
     replayInfo          = info;
@@ -4385,6 +4923,97 @@ bool netStartPacketPlayback(const char *path)
     // interrupted by this console command must unwind before changing its roster.
     return true;
 }
+
+bool netStartPacketPlayback(const char *path)
+{
+    if (gDemo.at1)
+        gDemo.StopPlayback();
+    if (gDemo.at0)
+        gDemo.Close();
+    netDisconnect();
+    std::string error;
+    if (beginPacketPlayback(path, error))
+        return true;
+    LOG_F(ERROR, "NET demo: %s", error.c_str());
+    return false;
+}
+
+bool netCanPlayPacketDemos()
+{
+    return !gDedicated;
+}
+
+bool netOpenPacketDemo(const char *path, std::string &error)
+{
+    if (!netCanPlayPacketDemos() || gNetMode != NETWORK_NONE)
+    {
+        error = "Disconnect before playing a packet demo";
+        return false;
+    }
+    if (gDemo.at1)
+        gDemo.StopPlayback();
+    if (gDemo.at0)
+        gDemo.Close();
+    if (packetDemo.state.active)
+        netClosePacketDemo();
+    else
+        disconnectSession(false);
+    gStartNewGame = false;
+
+    uint64_t duration = 0;
+    if (!beginPacketPlayback(path, error, &duration))
+        return false;
+    packetDemo.state.active = packetDemo.state.seeking = true;
+    packetDemo.state.duration = duration;
+    packetDemo.state.tickRate = replayInfo.tickRate;
+    packetDemo.path = path;
+    return true;
+}
+
+void netClosePacketDemo()
+{
+    if (packetDemo.state.active)
+    {
+        disconnectSession(false);
+        gStartNewGame = false;
+        DemoPlayerResetTitleWorld();
+    }
+    packetDemo = {};
+}
+
+NetDemoPlayback const &netGetPacketDemoPlayback()
+{
+    return packetDemo.state;
+}
+
+void netSetPacketDemoPaused(bool paused)
+{
+    auto &state = packetDemo.state;
+    if (!state.active || state.paused == paused)
+        return;
+    if (!paused && packetDemo.finished)
+        netSeekPacketDemo(0);
+    packetDemo.progress = double(state.position);
+    packetDemo.lastClock = timerGetFractionalTicks();
+    state.paused = paused;
+}
+
+void netSetPacketDemoSpeed(double speed)
+{
+    if (packetDemo.state.active && std::isfinite(speed))
+        packetDemo.state.speed = clamp(speed, 0.125, 8.0);
+}
+
+void netSeekPacketDemo(uint64_t position)
+{
+    auto &state = packetDemo.state;
+    if (!state.active)
+        return;
+    state.seeking = true;
+    packetDemo.seekTarget = std::min(position, state.duration);
+    packetDemo.rewind = packetDemo.seekTarget < state.position || (packetDemo.finished && packetDemo.seekTarget == 0);
+}
+
 bool netDemoReplayPacket(const uint8_t *data, size_t size)
 {
     netwire::Header h;
@@ -4395,21 +5024,31 @@ bool netDemoReplayPacket(const uint8_t *data, size_t size)
         return false;
     return acceptClientPacket(data, size, true);
 }
-void netBroadcastEvent(const uint8_t *data, size_t size)
+void netSendEvent(const uint8_t* data, size_t size, int target)
 {
 #ifndef NETCODE_DISABLE
-    if (!netIsServer() || !data || !size || size > 1024)
+    if (!netIsServer() || !data || !size || size > 1024 || target < -1 || target >= kMaxPlayers)
         return;
     netwire::Writer w;
     w.u32(serverTick);
     w.bytes(data, size);
-    if (netDemoIsRecording() && recordSlot >= 0 && slots[recordSlot].active && !recordNeedsWelcome)
+    if (netDemoIsRecording() && recordSlot >= 0 && (target < 0 || target == recordSlot)
+        && slots[recordSlot].active && !recordNeedsWelcome)
         netDemoRecordPacket(serverTick, envelope(netwire::Event, w.data));
-    for (auto &c : slots)
-        if (c.ready)
-            sendTo(c.peer, netwire::Event, w.data);
+    if (target >= 0)
+    {
+        if (slots[target].ready)
+            sendTo(slots[target].peer, netwire::Event, w.data);
+    }
+    else
+    {
+        for (auto &c : slots)
+            if (c.ready)
+                sendTo(c.peer, netwire::Event, w.data);
+    }
 #else
     UNREFERENCED_PARAMETER(data);
     UNREFERENCED_PARAMETER(size);
+    UNREFERENCED_PARAMETER(target);
 #endif
 }

@@ -30,9 +30,18 @@ NetLagCompensationTime netPredictViewTime();
 
 // Rendering only: never leave interpolated geometry in authoritative arrays.
 int netPredictLocalFraction();
-void netPredictBeginRender();
+void netPredictBeginRender(bool useLatestSnapshot = false);
 void netPredictEndRender();
 void netPredictInterpolateSprite(int spriteIndex, tspritetype *renderSprite);
+struct NetPlayerView
+{
+    vec3_t position;
+    int32_t spriteZ, weaponOffset;
+    fix16_t angle, horizon, slopeHorizon;
+    vec2_t bob, sway;
+    int16_t sector;
+};
+bool netPredictPlayerView(int player, NetPlayerView &view);
 
 // Weapon presentation marks a sound before playing it. Authoritative sound
 // events tagged with the generating command consume exactly one local match.

@@ -2,6 +2,7 @@
 #include "duke3d.h"
 #include "rnet.h"
 #include "rnet_snapshot.h"
+#include "rnet_prediction.h"
 #include "rnet_rules.h"
 #include "premap.h"
 #include <algorithm>
@@ -568,6 +569,198 @@ bool decode(const std::vector<uint8_t>& bytes, World& world, std::string& error)
     return check(world,error);
 }
 
+struct SectorMotion
+{
+    int index;
+    int32_t previousFloorZ, previousCeilingZ, floorZ, ceilingZ;
+};
+
+struct WallMotion
+{
+    int index;
+    vec2_t previous, current;
+};
+
+enum : uint8_t { HorizontalMotion = 1, VerticalMotion = 2 };
+
+struct SpritePose
+{
+    vec3_t pos;
+    int32_t floorZ;
+    int16_t angle;
+};
+
+struct SpriteMotion
+{
+    int index;
+    uint8_t axes;
+    SpritePose previous, current;
+    vec3_t tickPosition;
+};
+
+std::vector<SectorMotion> sectorMotion;
+std::vector<WallMotion> wallMotion;
+std::vector<SpriteMotion> spriteMotion;
+uint8_t spriteMotionAxes[MAXSPRITES];
+
+bool sameSpriteSlot(const spritetype& previous, const uspritetype& next)
+{
+    return previous.statnum < MAXSTATUS && next.statnum < MAXSTATUS && previous.owner == next.owner;
+}
+
+bool sameRiderArt(int previous, int next)
+{
+    // These actors animate by changing the sprite tile in simulation.
+    auto const frames = [previous, next](int first, unsigned count)
+    {
+        return unsigned(previous - first) < count && unsigned(next - first) < count;
+    };
+    return previous == next || (!RR && (frames(GREENSLIME, 8) || frames(SIDEBOLT1, 4))) || frames(BOLT1, 4);
+}
+
+bool sameGeometryTopology(const World& w)
+{
+    if (w.sectorCount != numsectors || w.wallCount != numwalls)
+        return false;
+    for (int i = 0; i < numsectors; ++i)
+        if (sector[i].wallptr != w.sectors[i].wallptr || sector[i].wallnum != w.sectors[i].wallnum)
+            return false;
+    for (int i = 0; i < numwalls; ++i)
+        if (wall[i].point2 != w.walls[i].point2 || wall[i].nextwall != w.walls[i].nextwall
+            || wall[i].nextsector != w.walls[i].nextsector)
+            return false;
+    return true;
+}
+
+void captureSpriteMotion(const World& w, const uint8_t* sectorAxes)
+{
+    for (int i = 0; i < MAXSPRITES; ++i)
+    {
+        auto const& previous = sprite[i];
+        auto const& next = w.sprites[i];
+        auto const& nextActor = w.actors[i];
+        uint8_t const previousAxes = spriteMotionAxes[i];
+        spriteMotionAxes[i] = 0;
+        if (!sameSpriteSlot(previous, next) || previous.sectnum != next.sectnum ||
+            previous.statnum == STAT_EFFECTOR || next.statnum == STAT_EFFECTOR ||
+            (next.picnum == APLAYER && next.owner >= 0 && next.statnum != STAT_ACTOR) ||
+            actor[i].lasttransport != nextActor.lasttransport || !sameRiderArt(previous.picnum, next.picnum))
+            continue;
+
+        uint8_t axes = sectorAxes[next.sectnum];
+        auto const& tickPosition = nextActor.bpos;
+        // A stopped mover can leave a static rider's tick position stale.
+        // Keep drawing its settled pose until that tick position catches up.
+        if (previous.x == next.x && previous.y == next.y && previous.ang == next.ang &&
+            (tickPosition.x != next.x || tickPosition.y != next.y))
+            axes |= previousAxes & HorizontalMotion;
+        if (previous.z == next.z && tickPosition.z != next.z)
+            axes |= previousAxes & VerticalMotion;
+
+        spriteMotionAxes[i] = axes;
+        if (axes != 0)
+            spriteMotion.push_back({ i, axes, { previous.xyz, actor[i].floorz, previous.ang },
+                                     { next.xyz, nextActor.floorz, next.ang }, tickPosition });
+    }
+}
+
+void captureWorldMotion(const World& w, bool continuous)
+{
+    sectorMotion.clear();
+    wallMotion.clear();
+    spriteMotion.clear();
+    if (!continuous || !sameGeometryTopology(w))
+    {
+        std::fill_n(spriteMotionAxes, MAXSPRITES, uint8_t(0));
+        return;
+    }
+
+    uint8_t sectorAxes[MAXSECTORS] = {};
+    for (int i = 0; i < numsectors; ++i)
+    {
+        auto const& next = w.sectors[i];
+        auto const& previous = sector[i];
+        if (next.floorz != previous.floorz || next.ceilingz != previous.ceilingz)
+            sectorMotion.push_back({ i, previous.floorz, previous.ceilingz, next.floorz, next.ceilingz });
+        if (next.floorz != previous.floorz)
+            sectorAxes[i] |= VerticalMotion;
+
+        for (int j = next.wallptr, end = next.wallptr + next.wallnum; j < end; ++j)
+        {
+            auto const& nextWall = w.walls[j];
+            auto const& previousWall = wall[j];
+            if (nextWall.x != previousWall.x || nextWall.y != previousWall.y)
+            {
+                wallMotion.push_back({ j, { previousWall.x, previousWall.y }, { nextWall.x, nextWall.y } });
+                sectorAxes[i] |= HorizontalMotion;
+            }
+        }
+    }
+    captureSpriteMotion(w, sectorAxes);
+}
+
+int32_t interpolateCoordinate(int32_t previous, int32_t current, int ratio)
+{
+    return int32_t(previous + (int64_t(current) - previous) * ratio / 65536);
+}
+
+struct WeaponMotion
+{
+    WeaponView start;
+    int handoffRatio;
+};
+
+WeaponMotion weaponMotion[MAXPLAYERS];
+
+WeaponView weaponPose(const DukePlayer_t& player)
+{
+    return { player.last_weapon >= 0 ? player.last_weapon : player.curr_weapon,
+             player.weapon_pos * player.weapon_pos };
+}
+
+WeaponView interpolateWeapon(const WeaponMotion& motion, WeaponView target, int ratio)
+{
+    if (ratio == 65536)
+        return target;
+    if (motion.handoffRatio == 0)
+        return { target.weapon, interpolateCoordinate(motion.start.drop, target.drop, ratio) };
+
+    constexpr int bottom = WEAPON_POS_RAISE * WEAPON_POS_RAISE;
+    if (ratio < motion.handoffRatio)
+        return { motion.start.weapon, interpolateCoordinate(motion.start.drop, bottom, divscale16(ratio, motion.handoffRatio)) };
+
+    ratio = divscale16(ratio - motion.handoffRatio, 65536 - motion.handoffRatio);
+    return { target.weapon, interpolateCoordinate(bottom, target.drop, ratio) };
+}
+
+WeaponMotion captureWeaponMotion(const WeaponMotion& motion, const DukePlayer_t& previous,
+                                 const DukePlayer_t& player, bool continuous, int ratio)
+{
+    WeaponView const target = weaponPose(player);
+    if (!continuous || player.kickback_pic != 0)
+        return { target, 0 };
+
+    WeaponView const start = interpolateWeapon(motion, weaponPose(previous), ratio);
+    if (start.weapon == target.weapon)
+        return { start, 0 };
+
+    // A normal switch lowers last_weapon to -9, swaps it out at +10, then
+    // raises curr_weapon toward zero. Keep the old art until it reaches the
+    // bottom, even if a snapshot skips over the actual swap tick.
+    bool const wasLowering = previous.last_weapon == start.weapon && previous.kickback_pic == 0
+        && previous.weapon_pos >= WEAPON_POS_LOWER && previous.weapon_pos < 0;
+    bool const pendingHandoff = motion.handoffRatio > 0 && start.weapon == motion.start.weapon;
+    if ((wasLowering || pendingHandoff) && previous.curr_weapon == player.curr_weapon
+        && player.last_weapon < 0 && player.weapon_pos >= 0 && player.weapon_pos <= WEAPON_POS_RAISE)
+    {
+        int const lowerTicks = wasLowering ? previous.weapon_pos - WEAPON_POS_LOWER + 1 : 1;
+        int const raiseTicks = WEAPON_POS_RAISE - player.weapon_pos;
+        return { start, divscale16(lowerTicks, lowerTicks + raiseTicks) };
+    }
+
+    return { target, 0 };
+}
+
 // Build maintains two intrusive lists; the wire has no list pointers. Rebuilding
 // each list once from validated membership makes cycles/duplicates impossible.
 void rebuildLists(const World& w)
@@ -591,6 +784,97 @@ void rebuildLists(const World& w)
     }
 }
 } // namespace
+
+WeaponView weaponView(int player)
+{
+    WeaponView const target = weaponPose(*g_player[player].ps);
+    if (client() && inGame() && !ud.pause_on)
+        return interpolateWeapon(weaponMotion[player], target, snapshotInterpolationFraction());
+    return target;
+}
+
+WorldInterpolation::WorldInterpolation(int ratio, bool enabled)
+    : active(enabled && (!spriteMotion.empty() || (ratio < 65536 && (!sectorMotion.empty() || !wallMotion.empty()))))
+{
+    if (!active)
+        return;
+
+    // Assign through the tracked fields so renderers invalidate cached geometry.
+    for (auto const& motion : sectorMotion)
+    {
+        auto& current = sector[motion.index];
+        current.floorz = interpolateCoordinate(motion.previousFloorZ, motion.floorZ, ratio);
+        current.ceilingz = interpolateCoordinate(motion.previousCeilingZ, motion.ceilingZ, ratio);
+    }
+    for (auto const& motion : wallMotion)
+    {
+        auto& current = wall[motion.index];
+        current.x = interpolateCoordinate(motion.previous.x, motion.current.x, ratio);
+        current.y = interpolateCoordinate(motion.previous.y, motion.current.y, ratio);
+    }
+    for (auto const& motion : spriteMotion)
+    {
+        auto& current = sprite[motion.index];
+        auto& currentActor = actor[motion.index];
+        // Drawing normally blends from the last simulation tick. The rider's
+        // pose already uses the same snapshot fraction as the sector.
+        if (motion.axes & HorizontalMotion)
+        {
+            current.x = currentActor.bpos.x = interpolateCoordinate(motion.previous.pos.x, motion.current.pos.x, ratio);
+            current.y = currentActor.bpos.y = interpolateCoordinate(motion.previous.pos.y, motion.current.pos.y, ratio);
+            int const delta = ((motion.current.angle - motion.previous.angle + 1024) & 2047) - 1024;
+            current.ang = interpolateCoordinate(motion.previous.angle, motion.previous.angle + delta, ratio) & 2047;
+        }
+        if (motion.axes & VerticalMotion)
+        {
+            current.z = currentActor.bpos.z = interpolateCoordinate(motion.previous.pos.z, motion.current.pos.z, ratio);
+            currentActor.floorz = interpolateCoordinate(motion.previous.floorZ, motion.current.floorZ, ratio);
+        }
+    }
+}
+
+WorldInterpolation::~WorldInterpolation()
+{
+    restore();
+}
+
+void WorldInterpolation::restore()
+{
+    if (!active)
+        return;
+    for (auto const& motion : sectorMotion)
+    {
+        auto& current = sector[motion.index];
+        current.floorz = motion.floorZ;
+        current.ceilingz = motion.ceilingZ;
+    }
+    for (auto const& motion : wallMotion)
+    {
+        auto& current = wall[motion.index];
+        current.x = motion.current.x;
+        current.y = motion.current.y;
+    }
+    for (auto const& motion : spriteMotion)
+    {
+        auto& current = sprite[motion.index];
+        auto& currentActor = actor[motion.index];
+        if (motion.axes & HorizontalMotion)
+        {
+            current.x = motion.current.pos.x;
+            current.y = motion.current.pos.y;
+            current.ang = motion.current.angle;
+            currentActor.bpos.x = motion.tickPosition.x;
+            currentActor.bpos.y = motion.tickPosition.y;
+        }
+        if (motion.axes & VerticalMotion)
+        {
+            current.z = motion.current.pos.z;
+            currentActor.bpos.z = motion.tickPosition.z;
+            currentActor.floorz = motion.current.floorZ;
+        }
+    }
+    active = false;
+}
 
 bool capture(std::vector<uint8_t>& bytes, std::string& error)
 {
@@ -680,7 +964,7 @@ bool validate(const std::vector<uint8_t>& bytes, std::string& error)
     return decode(bytes,*world,error);
 }
 
-bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
+bool apply(const std::vector<uint8_t>& bytes, int localSlot, bool interpolatePresentation, std::string& error)
 {
     std::unique_ptr<World> ptr(new World);
     World& w = *ptr;
@@ -703,6 +987,7 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
     G_MaybeAllocPlayer(localSlot);
     DukePlayer_t local = *g_player[localSlot].ps;
     uint8_t const previousFog = g_fogType;
+    captureWorldMotion(w, interpolatePresentation);
     numsectors = int16_t(w.sectorCount); numwalls = int16_t(w.wallCount);
     for (int i = 0; i < numsectors; ++i)
     {
@@ -720,9 +1005,7 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
     }
     for (int i = 0; i < MAXSPRITES; ++i)
     {
-        bool const sameSprite = sprite[i].statnum < MAXSTATUS && w.sprites[i].statnum < MAXSTATUS &&
-            sprite[i].picnum == w.sprites[i].picnum && sprite[i].owner == w.sprites[i].owner;
-        if (sameSprite)
+        if (sameSpriteSlot(sprite[i], w.sprites[i]) && sprite[i].picnum == w.sprites[i].picnum)
         {
             w.extensions[i].mdanimcur = spriteext[i].mdanimcur;
             w.extensions[i].mdanimtims = spriteext[i].mdanimtims;
@@ -762,6 +1045,9 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
     numyaxbunches = w.bunches;
     yax_update(w.bunches > 0 ? 2 : 1);
     bool const havePreviousSnapshot = inGame();
+    bool const liveClient = client();
+    int const previousSnapshotRatio = liveClient && !ud.pause_on ? snapshotInterpolationFraction() : 65536;
+    bool preservePredictionInterpolation = false;
     int tail = -1, count = 0;
     connecthead = -1;
     std::fill_n(connectpoint2,MAXPLAYERS,int16_t(-1));
@@ -769,21 +1055,45 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
     {
         G_MaybeAllocPlayer(i);
         const auto& p = w.players[i];
-        DukePlayer_t previous = *g_player[i].ps;
-        *g_player[i].ps = p.state;
+        auto& player = *g_player[i].ps;
+        DukePlayer_t const previous = player;
+        player = p.state;
         // The sender may never render this player's view. Use our previous
         // snapshot's roll as the interpolation endpoint instead.
-        g_player[i].ps->orotscrnang = p.state.rotscrnang;
-        // Preserve a full frame of previous authoritative camera position for
-        // the engine's existing interpolation without running client gameplay.
-        if (p.playing && previous.i == p.state.i && previous.cursectnum >= 0)
+        player.orotscrnang = player.rotscrnang;
+        bool const snapshotView = i != localSlot || playback();
+        bool const sameBody = previous.i == player.i && previous.cursectnum >= 0;
+        bool const wasPlaying = havePreviousSnapshot && g_player[i].connected;
+        // Avoid blending across joins, respawns, and large teleports.
+        bool const continuous = sameBody && wasPlaying && previous.newowner == player.newowner
+            && (previous.dead_flag == 0) == (player.dead_flag == 0)
+            && klabs(int64_t(previous.pos.x) - player.pos.x) < 8192
+            && klabs(int64_t(previous.pos.y) - player.pos.y) < 8192
+            && klabs(int64_t(previous.pos.z) - player.pos.z) < 32768;
+        if (liveClient)
+            weaponMotion[i] = captureWeaponMotion(weaponMotion[i], previous, player,
+                                                 p.playing && continuous && interpolatePresentation, previousSnapshotRatio);
+        if (i == localSlot)
+            preservePredictionInterpolation = p.playing && continuous && previous.on_crane == player.on_crane;
+        if (p.playing && (snapshotView || sameBody))
         {
-            g_player[i].ps->opos = previous.pos;
-            g_player[i].ps->oq16ang = previous.q16ang;
-            g_player[i].ps->oq16horiz = previous.q16horiz;
-            g_player[i].ps->oq16horizoff = previous.q16horizoff;
-            if (havePreviousSnapshot && g_player[i].connected)
-                g_player[i].ps->orotscrnang = previous.rotscrnang;
+            auto const& prior = (snapshotView ? continuous : sameBody) ? previous : p.state;
+            player.opos = prior.pos;
+            player.oq16ang = prior.q16ang;
+            player.oq16horiz = prior.q16horiz;
+            player.oq16horizoff = prior.q16horizoff;
+            if (snapshotView)
+                player.opyoff = prior.pyoff;
+            if (wasPlaying)
+                player.orotscrnang = prior.rotscrnang;
+        }
+        if (p.playing && liveClient && i == localSlot)
+        {
+            // A snapshot can arrive before the last blend finishes. Start
+            // from the displayed offset so arriving packets cannot rewind it.
+            player.opyoff = preservePredictionInterpolation
+                ? previous.opyoff + mulscale16(previous.pyoff - previous.opyoff, previousSnapshotRatio)
+                : player.pyoff;
         }
         *g_player[i].inputBits = p.input;
         g_player[i].pcolor = p.color; g_player[i].pteam = p.team;
@@ -820,8 +1130,8 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
     if (RRRA && previousFog != g_fogType) G_SetFog(g_fogType ? 2 : 0);
     randomseed = w.seed;
     lockclock = w.gameClock;
-    // Keep the local real-time clock monotonic; interpolation starts when a
-    // snapshot arrives rather than jumping the input/network pump clock.
+    // Keep the legacy presentation clock tied to snapshot arrival. The local
+    // predicted camera interpolates on its own input clock.
     ototalclock = totalclock;
     g_animateCnt = 0;
     g_interpolationCnt = 0;
@@ -836,24 +1146,9 @@ bool apply(const std::vector<uint8_t>& bytes, int localSlot, std::string& error)
         if (!apStrings[q.id]) apStrings[q.id] = (char*)Xcalloc(MAXQUOTELEN,1);
         Bmemcpy(apStrings[q.id],q.text,MAXQUOTELEN);
     }
-    resetPrediction();
+    resetPrediction(preservePredictionInterpolation && canPredictMovement(localSlot));
     P_UpdateScreenPal(g_player[screenpeek].ps);
     return true;
 }
 
-void resetPrediction()
-{
-    if (!index(myconnectindex,MAXPLAYERS) || !g_player[myconnectindex].ps) return;
-    const auto& p = *g_player[myconnectindex].ps;
-    mypos = p.pos; omypos = p.opos; myvel = p.vel;
-    myang = p.q16ang; omyang = p.oq16ang; myhoriz = p.q16horiz; omyhoriz = p.oq16horiz;
-    myhorizoff = p.q16horizoff; omyhorizoff = p.oq16horizoff; mycursectnum = p.cursectnum;
-    myjumpingcounter = p.jumping_counter; myjumpingtoggle = p.jumping_toggle;
-    myonground = p.on_ground; myhardlanding = p.hard_landing; myreturntocenter = p.return_to_center;
-    my_moto_speed = p.moto_speed; my_not_on_water = p.not_on_water; my_moto_on_ground = p.moto_on_ground;
-    my_moto_do_bump = p.moto_do_bump; my_moto_bump_fast = p.moto_bump_fast;
-    my_moto_on_oil = p.moto_on_oil; my_moto_on_mud = p.moto_on_mud;
-    my_moto_bump = p.moto_bump; my_moto_bump_target = p.moto_bump_target; my_moto_turb = p.moto_turb;
-    my_stairs = p.stairs;
-}
 } // namespace rnet

@@ -17,6 +17,7 @@ bool client() { return false; }
 bool dedicated() { return false; }
 bool playback() { return false; }
 bool inGame() { return false; }
+int snapshotInterpolationFraction() { return 65536; }
 uint32_t tick() { return 0; }
 uint32_t mapSerial() { return 0; }
 int localPlayer() { return myconnectindex; }
@@ -48,7 +49,7 @@ void setDedicated(bool) {}
 void setMaxPlayers(int) {}
 void queueMap(const std::string&, bool) { unavailable(); }
 std::string mapName() { return {}; }
-void mapLoaded(const char*) {}
+bool mapLoaded(const char*, uint32_t) { return true; }
 void contentReady(int) {}
 void fail(const std::string& reason) { OSD_Printf("NET error: %s\n",reason.c_str()); }
 void status() { unavailable(); }
@@ -81,5 +82,16 @@ bool argument(int, const char* const* argv, int& index)
 bool record(const char*) { unavailable(); return false; }
 void stopRecord() {}
 bool play(const char*) { unavailable(); return false; }
+bool canPlayDemos() { return false; }
+bool playDemo(const char*, std::string& error)
+{
+    error = "Packet demos require a build compiled with NETCODE=1.";
+    return false;
+}
+void stopDemo() {}
+DemoPlayback demoPlayback() { return {}; }
+void setDemoPaused(bool) {}
+void setDemoSpeed(double) {}
+void seekDemo(uint64_t) {}
 } // namespace rnet
 #endif

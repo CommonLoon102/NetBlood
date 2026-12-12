@@ -72,8 +72,8 @@ Start a headless server with hot-join and server-owned gameplay rules:
 
 ```sh
 ./nblood -dedicated -port 23513 -gametype bloodbath -maxplayers 8 \
-  -timelimit 15 -scorelimit 30 -autoaim off -weaponsstay permanent \
-  -itemsstay markers -monsters none -maplist rotation.txt
+  -timelimit 15 -scorelimit 30 -autoaim off -autoaimoverride on \
+  -weaponsstay permanent -itemsstay markers -monsters none -maplist rotation.txt
 ```
 
 Put one map name per line in `rotation.txt` on the game's search path; the list
@@ -98,8 +98,8 @@ Protected URI and Discord joins open a password entry screen automatically
 before downloading maps or checking assets. An incorrect password returns to
 the prompt so it can be corrected or the connection cancelled.
 
-See [dedicated startup rules](tests/network/README.md#dedicated-startup-rules)
-for all parameters, defaults, examples, and validation checks.
+See [Blood dedicated server startup settings](docs/networking.md#dedicated-server-startup-settings)
+for all launch options, defaults, and allowed combinations.
 
 ## PCExhumed
 A port of the PC version of Exhumed based on EDuke32.
@@ -161,7 +161,9 @@ Rednukem supports dedicated servers and hot-join, custom map and addon downloads
 voting, team chat, a scoreboard and lagometer, co-op lives and revival, map
 rotation, STUN discovery, and Discord/URI joining. See the
 [multiplayer guide](docs/rednukem-networking.md) for setup, supported game modes,
-server rules, password protection, and packet/legacy demo compatibility.
+server rules, password protection, and packet/legacy demo compatibility. See
+[Rednukem dedicated server startup settings](docs/rednukem-networking.md#dedicated-server-startup-settings)
+for all launch options, defaults, and allowed combinations.
 
 ## Building from source
 See: https://wiki.eduke32.com/wiki/Main_Page

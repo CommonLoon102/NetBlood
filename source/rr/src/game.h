@@ -303,6 +303,7 @@ extern int32_t g_quitDeadline;
 extern int32_t g_restorePalette;
 extern int32_t hud_glowingquotes;
 extern int32_t hud_showmapname;
+extern int32_t hud_killmessages;
 extern int32_t tempwallptr;
 extern int32_t ticrandomseed;
 extern int32_t vote_map;
@@ -322,6 +323,7 @@ int32_t A_InsertSprite(int16_t whatsect, int32_t s_x, int32_t s_y, int32_t s_z, 
 int A_Spawn(int spriteNum,int tileNum);
 int G_DoMoveThings(void);
 void G_TickQuotes(void);
+char const* G_NetworkAimedPlayerName(int viewer);
 //int32_t G_EndOfLevel(void);
 
 #ifdef YAX_ENABLE

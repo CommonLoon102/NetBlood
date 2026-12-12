@@ -62,6 +62,9 @@ The checks include:
   unreliable, and fragmented payloads each arrive exactly once. A run discards
   the first two of every three datagrams in both directions. Configured copy
   counts outside the supported range are clamped.
+- Real loopback datagrams with a controlled ENet clock. The test checks fixed
+  lag, per-packet jitter within the configured range, 50% and 100% loss,
+  teardown with delayed packets pending, and zero settings in both directions.
 - Packet-demo byte-exact round trips, 30 Hz pacing, multiple packets at one
   tick, tick wrap, map clock resets, exclusive record/playback state, every-byte
   truncation and corruption, trailing data, and invalid metadata/packet limits.
@@ -119,6 +122,10 @@ interposer, starts the ordinary executable in isolated directories, and sends
 movement/fire key events and normal console commands. It does not inject game
 state, shortcut handshake messages, or replace the game's transport.
 
+Run `python3 tests/network/music-disconnect.py --assets /path/to/blood-1.21`
+to check that the client stops playing level music after a dedicated server
+shuts down. The test measures a generated track in the SDL audio output.
+
 The dedicated process starts without `DISPLAY`, `WAYLAND_DISPLAY`, or
 `XAUTHORITY`, and with deliberately invalid video/audio drivers. Device-creation
 interposers fail the test if it opens a window or an SDL audio device. Its clock
@@ -163,6 +170,22 @@ server-full rejection. Add `--listen` to count the graphical host toward the
 16 slots, or `--scoreboard-screenshot` to capture the roster with a 320×200
 rendering area.
 
+## Demo player menus
+
+Run the interactive demo test with a Polymost build, X11, Pillow, and Blood 1.21 assets.
+
+```sh
+python3 tests/network/demo-menu.py \
+  --binary ./nblood --assets /path/to/blood-1.21 \
+  --stock-demos /path/to/original-demos --output /tmp/netblood-demo-menu
+```
+
+The test records input and two-map packet demos, drives the file picker and
+playback controls with SDL input, and checks the final authoritative packet
+snapshot. `--stock-demos` adds direct CLI playback checks for the supplied DOS
+recordings and opens the first in the graphical player. Use `--no-packet` with
+a `NETCODE=0` build.
+
 ## Public and team chat
 
 Open the ordinary chat input (the `Send_Message` action, normally T). In teams
@@ -197,6 +220,9 @@ for Polymost or `--renderer 5` for Vulkan; `--skip-screenshots` omits captures.
 the dedicated clients use Vulkan.
 
 ## Dedicated startup rules
+
+See the [Blood dedicated server startup settings](../../docs/networking.md#dedicated-server-startup-settings)
+for the complete option reference.
 
 Dedicated and graphical servers are open by default. Add
 `-password "open sesame"` to require an exact, case-sensitive password. Omit
@@ -247,8 +273,8 @@ For example, run a two-map Bloodbath rotation with a 15-minute or 30-frag limit:
 
 ```sh
 ./nblood -dedicated -port 23513 -gametype bloodbath -maxplayers 8 \
-  -timelimit 15 -scorelimit 30 -autoaim off -weaponsstay permanent \
-  -itemsstay markers -monsters none -maplist rotation.txt
+  -timelimit 15 -scorelimit 30 -autoaim off -autoaimoverride on \
+  -weaponsstay permanent -itemsstay markers -monsters none -maplist rotation.txt
 ```
 
 `rotation.txt` contains one map name per line. Blank lines and `#` or `;`
@@ -271,44 +297,7 @@ For cooperative episode play:
   -weaponsstay markers -itemsstay respawn -monsters respawn
 ```
 
-Episode numbers start at 1 and must name a cooperative episode in the selected
-INI. Normal and secret exits follow that episode's definitions; finishing the
-episode starts it again. `-map`, `-maplist`, and `-episode` are mutually
-exclusive.
-
-| Parameter | Values and defaults |
-| --- | --- |
-| `-port` | UDP port 1–65535; default 23513 |
-| `-gametype` | `coop` (default), `bloodbath`, `teams` |
-| `-maxplayers` | 1–16; default 8; `-server N` remains an alias for the cap |
-| `-timelimit` | Integer minutes 0–10080; 0 (default) means unlimited |
-| `-scorelimit` | 0–2147483647; 0 (default) means unlimited; Bloodbath or teams only |
-| `-autoaim` | `on` (default) or `off`, applied to every player |
-| `-weaponsstay` | `norespawn`, `permanent` (default), `respawn`, `markers` |
-| `-itemsstay` | `norespawn` (default), `respawn`, `markers` |
-| `-monsters` | `none`, `spawn`, `respawn`; default `spawn` in co-op, `none` in Bloodbath or teams |
-| `-nodudes` | No value; disables monsters, equivalent to `-monsters none` on dedicated servers |
-| `-friendlyfire` | `on` or `off` (default); teammate damage in co-op and teams |
-| `-holsterweapon` | `on` or `off` (default); permission to holster in Bloodbath |
-| `-chaseview` | `on` or `off` (default); permission to use chase view in Bloodbath |
-| `-mapvote` | `on` (default) or `off`; enables player map, restart and team-shuffle votes |
-| `-maplist` | A `.txt` filename, up to 256 maps and 128 KiB |
-| `-episode` | Cooperative episode, numbered from 1 |
-| `-difficulty` | Cooperative difficulty 0–4; default 2; `-s` remains supported |
-| `-losekeys` | `on` (default) or `off`; cooperative play only |
-| `-lives` | Total lives per player per level, 1–255; default 4; `0` enables legacy unlimited respawn; dedicated co-op only |
-
-Weapon, item and monster modes apply to co-op, Bloodbath and teams. For weapons
-and items, `norespawn` removes pickups after collection, `respawn` restores
-them after a delay, and `markers` adds pickup location markers during that
-delay. `permanent` keeps weapons available after collection. Monster `spawn`
-enables normal map monsters; `respawn` also brings killed monsters back after
-a delay, and `none` disables them. Map-specific respawn flags can force or
-suppress normal respawn behavior. Ammo uses the weapon mode for respawn and
-the item mode for marker visibility. Repeated options use the last value;
-this also applies when mixing `-nodudes` with `-monsters`.
-
-`net_status` reports these effective modes as integers:
+`net_status` reports the effective pickup and monster modes as integers:
 
 | Field | Mode values |
 | --- | --- |
@@ -326,15 +315,17 @@ the map list. With an explicit cooperative episode, a time limit follows the
 normal exit; without a map list or explicit episode, limits restart the current
 map. Bloodbath uses individual frag totals; teams uses team totals. The
 clock also runs while the server is empty. `net_status` prints effective rules
-and each player's effective autoaim/skill. Connected clients cannot change
-maps or restart games directly, start games, host another server, or change server-owned
-autoaim through their console or menus. Disconnecting explicitly returns to
-local play.
+and each player's effective autoaim/skill. Clients start with the server's
+autoaim mode. With `-autoaimoverride on`, they can change their own mode in
+**Options → Game Setup → Auto Aim** or with `cl_autoaim`. Select **Use Server
+Setting** or enter `cl_autoaim default` to follow the server's mode again.
+Connected clients cannot change maps or restart games directly, start games,
+or host another server. Disconnecting explicitly returns to local play.
 
 The mandatory rule metadata, map-vote, cinematic, scoreboard and command
-view-time messages use wire protocol 10. Rebuild the server and all connected
-clients together. The game also plays version 9 packet demos, and legacy DOS
-input-demo recording and playback retain their original formats.
+view-time messages use wire protocol 11. Rebuild the server and all connected
+clients together. Legacy DOS input-demo recording and playback retain their
+original formats.
 
 Exercise CLI validation and live enforcement under the same X11/asset setup:
 
@@ -361,8 +352,9 @@ the client's camera state. Separate sessions enable each permission independentl
 and retain it across restarts; co-op and teams retain both controls even when the
 Bloodbath-only switches are explicitly off. Invalid/missing switch values and
 use without `-dedicated` are also rejected.
-Real ENet probes request forbidden autoaim and difficulty values in their
-profiles; the authoritative player profiles must keep the configured values.
+Real ENet probes request different autoaim and difficulty values in their
+profiles. With overrides disabled, the authoritative profiles retain the
+server's configured values.
 The output retains exact command lines, process logs, statuses and a binary
 hash in `result.json`. It tests console authority enforcement; the separate
 menu guards are not exercised by synthetic menu navigation.
@@ -732,12 +724,12 @@ client receives a rejection explaining the mismatch; current clients keep the
 error and update guidance visible after disconnecting, including when an older
 server sends only its historical rejection packet.
 
-The harness checks real-server connections advertising protocols 9, 10 and 11,
-verifies the version/build advertisement arrives first, and confirms mismatched
-peers never enter gameplay. A normal current client must still join. Small ENet
-server fixtures then require older/newer protocols or send an old-format
-rejection to real graphical clients. These cases verify disconnects without
-content approval or gameplay, visible errors retained after three seconds, and
+The harness checks real-server connections advertising older, current, and
+newer protocols, verifies the version/build advertisement arrives first, and
+confirms mismatched peers never enter gameplay. A normal current client must
+still join. Small ENet server fixtures require older or newer protocols or send
+an old-format rejection to real graphical clients. These cases verify disconnects
+without content approval or gameplay, visible errors retained after three seconds, and
 no unrelated mod-installation report. Screenshots, peer logs, binary digest and
 results are saved beside `result.json`; `--skip-screenshots` omits image captures.
 The existing content-handshake helper also validates the advertisement before

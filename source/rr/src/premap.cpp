@@ -2381,10 +2381,9 @@ static void G_LoadMapHack(char *outbuf, const char *filename)
     }
 }
 
-// levnamebuf should have at least size BMAX_PATH
-void G_SetupFilenameBasedMusic(char *nameBuf, const char *fileName, int levelNum)
+// nameBuf should have at least size BMAX_PATH.
+char const *G_FindFilenameBasedMusic(char *nameBuf, const char *fileName)
 {
-    char *p;
     char const *exts[] = {
 #ifdef HAVE_FLAC
         "flac",
@@ -2395,31 +2394,42 @@ void G_SetupFilenameBasedMusic(char *nameBuf, const char *fileName, int levelNum
         "mid"
     };
 
-    Bstrncpy(nameBuf, fileName, BMAX_PATH);
+    Bstrncpyz(nameBuf, fileName, BMAX_PATH);
+
+    // Bcorrectfilename can normalize up to 64 components.
+    if (std::count_if(nameBuf, nameBuf + Bstrlen(nameBuf), [](char c) { return c == '/' || c == '\\'; }) >= 64)
+        return "dethtoll.mid";
 
     Bcorrectfilename(nameBuf, 0);
 
-    if (NULL == (p = Bstrrchr(nameBuf, '.')))
-    {
-        p = nameBuf + Bstrlen(nameBuf);
-        p[0] = '.';
-    }
+    char *suffix = Bstrrchr(nameBuf, '.');
+    if (suffix == nullptr)
+        suffix = nameBuf + Bstrlen(nameBuf);
+    size_t const capacity = BMAX_PATH - (suffix - nameBuf);
 
     for (auto & ext : exts)
     {
         int32_t kFile;
 
-        Bmemcpy(p+1, ext, Bstrlen(ext) + 1);
+        size_t const extensionLength = Bstrlen(ext) + 1;
+        if (extensionLength >= capacity)
+            continue;
+        *suffix = '.';
+        Bmemcpy(suffix + 1, ext, extensionLength);
 
         if ((kFile = kopen4loadfrommod(nameBuf, 0)) != -1)
         {
             kclose(kFile);
-            realloc_copy(&g_mapInfo[levelNum].musicfn, nameBuf);
-            return;
+            return nameBuf;
         }
     }
 
-    realloc_copy(&g_mapInfo[levelNum].musicfn, "dethtoll.mid");
+    return "dethtoll.mid";
+}
+
+void G_SetupFilenameBasedMusic(char *nameBuf, const char *fileName, int levelNum)
+{
+    realloc_copy(&g_mapInfo[levelNum].musicfn, G_FindFilenameBasedMusic(nameBuf, fileName));
 }
 
 static int32_t G_LoadNetworkBoard(const char* filename,char flags,vec3_t* position,int16_t* angle,int16_t* sectorNumber)
@@ -2434,11 +2444,15 @@ static int32_t G_LoadNetworkBoard(const char* filename,char flags,vec3_t* positi
         // A downloaded archive must not execute an embedded map-name.cfg.
         flags|=8;
     }
-    int32_t const result=engineLoadBoard(filename,flags,position,angle,sectorNumber);
-    if(result>=0&&rnet::server())
+    uint32_t mapCrc = 0;
+    bool const networkMap = rnet::active();
+    int32_t const result = engineLoadBoard(filename, flags, position, angle, sectorNumber, networkMap ? &mapCrc : nullptr);
+    if (result >= 0 && networkMap)
     {
-        rnet::mapLoaded(filename);
-        rnet::content::mapLoaded(flags&3);
+        if (!rnet::mapLoaded(filename, mapCrc))
+            return -3;
+        if (rnet::server())
+            rnet::content::mapLoaded(flags & 3);
     }
     return result;
 }
@@ -2650,10 +2664,13 @@ int G_EnterLevel(int gameMode)
 
     if (gameMode & (MODE_GAME|MODE_EOL))
     {
+        bool const keepDemoMenu = (g_currentMenu == MENU_DEMOPLAYER || g_currentMenu == MENU_PLAYDEMO)
+            && rnet::demoPlayback().active;
         for (TRAVERSE_CONNECT(i))
         {
-            g_player[i].ps->gm = MODE_GAME;
-            Menu_Close(i);
+            g_player[i].ps->gm = MODE_GAME | (keepDemoMenu ? MODE_MENU : 0);
+            if (!keepDemoMenu)
+                Menu_Close(i);
         }
     }
     else if (gameMode & MODE_RESTART)
@@ -2662,9 +2679,6 @@ int G_EnterLevel(int gameMode)
             g_player[myconnectindex].ps->gm = MODE_DEMO;
         else g_player[myconnectindex].ps->gm = MODE_GAME;
     }
-
-    if ((ud.recstat == 1) && (gameMode&MODE_RESTART) != MODE_RESTART)
-        G_OpenDemoWrite();
 
 #ifndef EDUKE32_TOUCH_DEVICES
     if (VOLUMEONE && ud.level_number == 0 && ud.recstat != 2)
@@ -2752,6 +2766,11 @@ int G_EnterLevel(int gameMode)
         RT_ResetBarScroll();
 
     Net_WaitForEverybody();
+
+    // Capture the level after its simulation state has been initialized.
+    if (ud.recstat == 1 && !(gameMode & MODE_RESTART))
+        G_OpenDemoWrite();
+
     return 0;
 }
 

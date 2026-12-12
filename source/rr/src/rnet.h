@@ -13,7 +13,7 @@ namespace rnet
 {
 namespace rules { struct HostSettings; }
 
-constexpr uint32_t Protocol = 1;
+constexpr uint32_t Protocol = 2;
 constexpr unsigned TickRate = 30;
 constexpr size_t MaxMessage = 16u * 1024u * 1024u;
 enum Message : uint8_t
@@ -27,6 +27,7 @@ bool client();
 bool dedicated();
 bool playback();
 bool inGame();
+int snapshotInterpolationFraction();
 uint32_t tick();
 uint32_t mapSerial();
 int localPlayer();
@@ -56,7 +57,7 @@ void setDedicated(bool value);
 void setMaxPlayers(int value);
 void queueMap(const std::string& map, bool restart = false);
 std::string mapName();
-void mapLoaded(const char* path);
+bool mapLoaded(const char* path, uint32_t crc);
 void contentReady(int player);
 void fail(const std::string& reason);
 void status();
@@ -72,4 +73,21 @@ bool argument(int argc, const char* const* argv, int& index);
 bool record(const char* path);
 void stopRecord();
 bool play(const char* path);
+
+// Interactive packet playback uses elapsed recording ticks across map changes.
+struct DemoPlayback
+{
+    bool active = false, paused = false, seeking = false;
+    uint64_t position = 0, duration = 0;
+    uint32_t tickRate = TickRate;
+    double speed = 1.0;
+    std::string error;
+};
+bool canPlayDemos();
+bool playDemo(const char* path, std::string& error);
+void stopDemo();
+DemoPlayback demoPlayback();
+void setDemoPaused(bool paused);
+void setDemoSpeed(double speed);
+void seekDemo(uint64_t position);
 }

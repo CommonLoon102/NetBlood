@@ -23,6 +23,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "compat.h"
 
 #include "duke3d.h"
+#include "demo.h"
+#include "demoplayer.h"
 #include "rnet.h"
 #include "rnet_sound.h"
 #include "renderlayer.h" // for win_gethwnd()
@@ -38,6 +40,8 @@ static char *MusicPtr = NULL;
 static int32_t MusicVoice = -1;
 static bool MusicPaused = false;
 static bool SoundPaused = false;
+static bool DemoPlayerMenuMusicSuppressed;
+static int32_t DemoPlayerMenuTrack = -1;
 
 std::atomic<uint32_t> dnum;
 uint32_t dq[DQSIZE];
@@ -317,11 +321,12 @@ static void S_SetMusicIndex(unsigned int m)
     ud.music_level   = m % MAXLEVELS;
 }
 
-bool S_TryPlayLevelMusic(unsigned int m)
+bool S_TryPlayLevelMusic(unsigned int m, char const *musicfn)
 {
     if (RR)
         return 1;
-    char const * musicfn = g_mapInfo[m].musicfn;
+    if (musicfn == nullptr)
+        musicfn = g_mapInfo[m].musicfn;
 
     if (musicfn != NULL)
     {
@@ -335,9 +340,9 @@ bool S_TryPlayLevelMusic(unsigned int m)
     return true;
 }
 
-void S_PlayLevelMusicOrNothing(unsigned int m)
+void S_PlayLevelMusicOrNothing(unsigned int m, char const *musicfn)
 {
-    if (S_TryPlayLevelMusic(m))
+    if (S_TryPlayLevelMusic(m, musicfn))
     {
         S_StopMusic();
         S_SetMusicIndex(m);
@@ -346,6 +351,13 @@ void S_PlayLevelMusicOrNothing(unsigned int m)
 
 int S_TryPlaySpecialMusic(unsigned int m)
 {
+    if (m == MUS_INTRO && DemoPlayerMenuMusicSuppressed)
+    {
+        if (!RR && ud.config.MusicToggle)
+            DemoPlayerMenuTrack = MUS_INTRO;
+        return 0;
+    }
+
     if (REALITY && m == MUS_INTRO)
     {
         if (g_musicIndex != MUS_INTRO)
@@ -391,6 +403,35 @@ void S_PlaySpecialMusicOrNothing(unsigned int m)
         S_StopMusic();
         S_SetMusicIndex(m);
     }
+}
+
+void S_SetDemoPlayerMenuMusicSuppressed(bool suppressed)
+{
+    if (DemoPlayerMenuMusicSuppressed == suppressed)
+        return;
+
+    DemoPlayerMenuMusicSuppressed = suppressed;
+    if (suppressed)
+    {
+        if (RR && MusicPtr)
+            DemoPlayerMenuTrack = g_cdTrack;
+        else if (!RR && g_musicIndex == MUS_INTRO && (MusicPtr || REALITY))
+            DemoPlayerMenuTrack = MUS_INTRO;
+
+        if (DemoPlayerMenuTrack >= 0)
+            S_StopMusic();
+        return;
+    }
+
+    int32_t const track = DemoPlayerMenuTrack;
+    DemoPlayerMenuTrack = -1;
+    if (!ud.config.MusicToggle)
+        return;
+
+    if (track == MUS_INTRO)
+        S_PlaySpecialMusicOrNothing(MUS_INTRO);
+    else if (track >= 0)
+        S_PlayRRMusic(track);
 }
 
 int32_t S_GetMusicPosition(void)
@@ -693,7 +734,8 @@ int S_PlaySound3D(int num, int spriteNum, const vec3_t *pos)
 
     const DukePlayer_t *const pPlayer = g_player[myconnectindex].ps;
 
-    if (((snd.m & SF_ADULT) && ud.lockout) || (unsigned)spriteNum >= MAXSPRITES || ((pPlayer->gm & MODE_MENU) && !rnet::active()) || !FX_VoiceAvailable(snd.pr)
+    bool const muteForMenu = (pPlayer->gm & MODE_MENU) && !rnet::active() && !Demo_PlayerIsActive();
+    if (((snd.m & SF_ADULT) && ud.lockout) || (unsigned)spriteNum >= MAXSPRITES || muteForMenu || !FX_VoiceAvailable(snd.pr)
         || (pPlayer->timebeforeexit > 0 && pPlayer->timebeforeexit <= GAMETICSPERSEC * 3))
         return -1;
 
@@ -971,7 +1013,7 @@ void S_Update(void)
     const vec3_t *c;
     int32_t ca,cs;
 
-    if (ud.camerasprite == -1)
+    if (ud.camerasprite == -1 || demoPlayer::useFirstPersonView() || demoPlayer::useThirdPersonView())
     {
         c = &CAMERA(pos);
         cs = CAMERA(sect);

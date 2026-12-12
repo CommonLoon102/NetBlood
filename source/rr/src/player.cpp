@@ -24,7 +24,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "demo.h"
 #include "world_lighting.h"
 #include "rnet.h"
+#include "rnet_prediction.h"
 #include "rnet_rules.h"
+#include "rnet_snapshot.h"
+#include "rnet_social.h"
 #include "render_bounds.h"
 
 #ifdef __ANDROID__
@@ -2124,13 +2127,17 @@ static int P_DisplayAccess(int accessShade)
     return 1;
 }
 
-void P_DisplayWeapon(void)
+void P_DisplayWeapon(bool firstPerson, bool thirdPerson)
 {
     if (rnet::rules::downed(screenpeek) || rnet::rules::spectating(screenpeek))
         return;
 
     if (REALITY)
-        return RT_P_DisplayWeapon();
+    {
+        if (!thirdPerson)
+            RT_P_DisplayWeapon(firstPerson);
+        return;
+    }
 
     DukePlayer_t *const  pPlayer     = g_player[screenpeek].ps;
     const int16_t *const weaponFrame = &pPlayer->kickback_pic;
@@ -2167,13 +2174,19 @@ void P_DisplayWeapon(void)
         return;
     }
 
-    if (pPlayer->newowner >= 0 || ud.camerasprite >= 0 || (!RR && pPlayer->over_shoulder_on > 0)
-        || (sprite[pPlayer->i].pal != 1 && sprite[pPlayer->i].extra <= 0))
+    bool const recordedCameraHidesWeapon = pPlayer->newowner >= 0 || ud.camerasprite >= 0 || (!RR && pPlayer->over_shoulder_on > 0);
+    bool const overrideCamera = firstPerson || thirdPerson;
+    bool const hideWeapon = overrideCamera ? thirdPerson && !RR : recordedCameraHidesWeapon;
+    if (hideWeapon || (sprite[pPlayer->i].pal != 1 && sprite[pPlayer->i].extra <= 0))
         return;
 
+    // A HUD added by the camera override must not advance Redneck's gameplay RNG.
+    bool const addedWeaponView = overrideCamera && recordedCameraHidesWeapon;
+
+    auto const weaponView = rnet::weaponView(screenpeek);
     int weaponX       = (160) - 90;
     int weaponY       = klabs(pPlayer->look_ang) / 9;
-    int weaponYOffset = 80 - (pPlayer->weapon_pos * pPlayer->weapon_pos);
+    int weaponYOffset = 80 - weaponView.drop;
     int weaponShade   = (RR && pPlayer->cursectnum >= 0 && g_shadedSector[pPlayer->cursectnum]) ? 16 : (sprite[pPlayer->i].shade <= 24 ? sprite[pPlayer->i].shade : 24);
 
     int32_t weaponBits = 0;
@@ -2197,9 +2210,9 @@ void P_DisplayWeapon(void)
     weaponYOffset -= (pPlayer->hard_landing << 3);
 
     if (WW2GI)
-        currentWeapon   = PWEAPON(screenpeek, (pPlayer->last_weapon >= 0) ? pPlayer->last_weapon : pPlayer->curr_weapon, WorksLike);
+        currentWeapon   = PWEAPON(screenpeek, weaponView.weapon, WorksLike);
     else
-        currentWeapon   = (pPlayer->last_weapon >= 0) ? pPlayer->last_weapon : pPlayer->curr_weapon;
+        currentWeapon   = weaponView.weapon;
     hudweap.gunposy     = weaponYOffset;
     hudweap.lookhoriz   = weaponY;
     hudweap.cur         = currentWeapon;
@@ -2230,7 +2243,7 @@ void P_DisplayWeapon(void)
         if (pPlayer->on_motorcycle)
         {
             int motoTile = MOTOHIT;
-            if (!g_netServer && numplayers == 1)
+            if (!addedWeaponView && !g_netServer && numplayers == 1)
             {
                 if (*weaponFrame)
                 {
@@ -2364,7 +2377,7 @@ void P_DisplayWeapon(void)
             case 1: break;
             case 2:
                 if ((unsigned)hudweap.cur < MAX_WEAPONS && hudweap.cur != KNEE_WEAPON)
-                    rotatesprite_win(160 << 16, (180 + (pPlayer->weapon_pos * pPlayer->weapon_pos)) << 16, divscale16(ud.statusbarscale, 100), 0,
+                    rotatesprite_win(160 << 16, (180 + weaponView.drop) << 16, divscale16(ud.statusbarscale, 100), 0,
                                         (!RR && hudweap.cur == GROW_WEAPON) ? GROWSPRITEICON : WeaponPickupSprites[hudweap.cur], 0,
                                         0, 2);
             default: goto enddisplayweapon;
@@ -2503,7 +2516,7 @@ void P_DisplayWeapon(void)
                 }
                 else
                 {
-                    if (!g_netServer && ud.multimode < 2)
+                    if (!addedWeaponView && !g_netServer && ud.multimode < 2)
                     {
                         if (g_chickenWeaponTimer)
                         {
@@ -3758,7 +3771,9 @@ void P_GetInput(int playerNum)
         return;
     }
 
-    int16_t const q16ang = fix16_to_int(pPlayer->q16ang);
+    // A live client's movement follows the same facing as its predicted view.
+    bool const predictedFacing = rnet::canPredictMovement(playerNum) && unsigned(mycursectnum) < unsigned(numsectors);
+    int16_t const q16ang = fix16_to_int(predictedFacing ? myang : pPlayer->q16ang);
 
     localInput.fvel = mulscale9(input.fvel, sintable[(q16ang + 2560) & 2047]) +
                       mulscale9(input.svel, sintable[(q16ang + 2048) & 2047]) +
@@ -5582,7 +5597,9 @@ void P_FragPlayer(int playerNum)
                 g_player[playerNum].frags[playerNum]++;  // deaths
             }
 
-            if (playerNum == screenpeek)
+            if (rnet::active())
+                rnet::social::playerFragged(playerNum, pPlayer->frag_ps);
+            else if (playerNum == screenpeek)
             {
                 Bsprintf(apStrings[QUOTE_RESERVED], "Killed by %s", &g_player[pPlayer->frag_ps].user_name[0]);
                 P_DoQuote(QUOTE_RESERVED, pPlayer);
@@ -5605,13 +5622,14 @@ void P_FragPlayer(int playerNum)
             if (actor[pPlayer->i].picnum != APLAYERTOP)
             {
                 pPlayer->fraggedself++;
-                if ((unsigned)pPlayer->wackedbyactor < MAXTILES && A_CheckEnemyTile(sprite[pPlayer->wackedbyactor].picnum))
+                if ((unsigned)pPlayer->wackedbyactor < MAXSPRITES && A_CheckEnemyTile(sprite[pPlayer->wackedbyactor].picnum))
                     Bsprintf(tempbuf, apStrings[OBITQUOTEINDEX + (krand2() % g_numObituaries)], "A monster",
                              &g_player[playerNum].user_name[0]);
                 else if (actor[pPlayer->i].picnum == NUKEBUTTON)
                     Bsprintf(tempbuf, "^02%s^02 tried to leave", &g_player[playerNum].user_name[0]);
                 else
                 {
+                    if (rnet::active()) rnet::social::playerFragged(playerNum, playerNum);
                     // random suicide death string
                     Bsprintf(tempbuf, apStrings[SUICIDEQUOTEINDEX + (krand2() % g_numSelfObituaries)],
                              &g_player[playerNum].user_name[0]);

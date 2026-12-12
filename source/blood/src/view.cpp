@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include "compat.h"
@@ -43,6 +44,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "function.h"
 #include "db.h"
 #include "demo.h"
+#include "demoplayer.h"
 #include "endgame.h"
 #include "gamemenu.h"
 #include "gameutil.h"
@@ -120,6 +122,16 @@ int gViewIndex;
 
 namespace
 {
+VIEWPOS viewPlaybackPosition(BloodDemoPlayer::Camera camera)
+{
+    switch (camera)
+    {
+    case BloodDemoPlayer::Camera::FirstPerson: return VIEWPOS_0;
+    case BloodDemoPlayer::Camera::ThirdPerson: return VIEWPOS_1;
+    default: return gViewPos;
+    }
+}
+
 bool coopSpectating = false;
 
 bool coopSpectatorTargetValid(int slot)
@@ -1953,9 +1965,11 @@ void viewDrawListenStunEndpoint()
 bool viewDrawScoreboard()
 {
     bool const intermission = netIntermissionActive();
-    if (gGameOptions.nGameType == kGameTypeSinglePlayer
-        || (!intermission && (!gShowScoreboard || gInputMode != INPUT_MODE_0))
-        || gGameMenuMgr.m_bActive || OSD_GetRowsCur() > 0) return false;
+    bool const displayScoreboard = gGameMenuMgr.m_bActive
+        ? BloodDemoPlayer::isHiddenPacketPlayback() && gShowScoreboard
+        : intermission || (gShowScoreboard && gInputMode == INPUT_MODE_0);
+    if (!displayScoreboard || gGameOptions.nGameType == kGameTypeSinglePlayer || OSD_GetRowsCur() > 0)
+        return false;
     int endpointColor;
     std::string const endpoint = netGetScoreboardEndpoint(endpointColor);
     bool const hasEndpoint = !endpoint.empty();
@@ -2005,7 +2019,9 @@ bool viewDrawScoreboard()
     scoreboardCanvasBegin();
     rect(-1, -1, width + 2, height + 2, 0x716454);
     rect(0, 0, width, height, 0x141416);
-    text(intermission ? "FINAL SCOREBOARD" : "SCOREBOARD", 8, 7, 0xf3e5c8, false);
+    auto const limits = netGetScoreboardLimits();
+    int const titleTop = limits.remainingSeconds >= 0 || limits.scoreLimit ? 3 : 7;
+    text(intermission ? "FINAL SCOREBOARD" : "SCOREBOARD", 8, titleTop, 0xf3e5c8, false);
     char teamSummary[48];
     const char *mode = teams ? "TEAMS" : gGameOptions.nGameType == kGameTypeCoop ? "CO-OP" : "BLOODBATH";
     if (compact && teams)
@@ -2013,7 +2029,19 @@ bool viewDrawScoreboard()
         Bsnprintf(teamSummary, sizeof(teamSummary), "BLUE %d   RED %d   JOINING %d", teamCounts[0], teamCounts[1], teamCounts[2]);
         mode = teamSummary;
     }
-    text(mode, width - 8, 8, 0xc0b6a2, true, true);
+    text(mode, width - 8, titleTop + 1, 0xc0b6a2, true, true);
+    if (limits.remainingSeconds >= 0)
+    {
+        char timer[32];
+        Bsnprintf(timer, sizeof(timer), "TIME LEFT %d:%02d", limits.remainingSeconds / 60, limits.remainingSeconds % 60);
+        text(timer, 8, 12, 0xf3cf82);
+    }
+    if (limits.scoreLimit)
+    {
+        char score[32];
+        Bsnprintf(score, sizeof(score), "SCORE LIMIT %u", limits.scoreLimit);
+        text(score, width - 8, 12, 0xc0b6a2, true, true);
+    }
     rect(8, 20, width - 16, 1, 0x645848);
     auto columns = [&](int top)
     {
@@ -3220,6 +3248,7 @@ tspritetype *viewAddEffect(int nTSprite, VIEW_EFFECT nViewEffect)
 
 LOCATION gPrevSpriteLoc[kMaxSprites];
 static LOCATION gViewSpritePredictLoc;
+static int16_t gViewSpritePredictSector;
 
 #ifdef USE_OPENGL
 static unsigned viewCollectRealtimeLights(RealtimeLight *lights, int32_t cX, int32_t cY, int32_t cZ, uint8_t *lightSources = nullptr)
@@ -3424,6 +3453,7 @@ void viewProcessSprites(int32_t cX, int32_t cY, int32_t cZ, int32_t cA, int32_t 
     UNREFERENCED_PARAMETER(smooth);
     dassert(spritesortcnt <= kMaxViewSprites);
     bool const interpolateView = gViewInterpolate && !netIntermissionActive();
+    bool const firstPerson = viewPlaybackPosition(BloodDemoPlayer::camera()) == VIEWPOS_0;
     gCameraAng = cA;
     int nViewSprites = spritesortcnt;
     for (int nTSprite = spritesortcnt-1; nTSprite >= 0; nTSprite--)
@@ -3456,6 +3486,7 @@ void viewProcessSprites(int32_t cX, int32_t cY, int32_t cZ, int32_t cA, int32_t 
             pTSprite->y = gViewSpritePredictLoc.y;
             pTSprite->z = gViewSpritePredictLoc.z;
             pTSprite->ang = fix16_to_int(gViewSpritePredictLoc.ang);
+            pTSprite->sectnum = gViewSpritePredictSector;
         }
         else if (netPredictActive())
         {
@@ -3804,7 +3835,7 @@ void viewProcessSprites(int32_t cX, int32_t cY, int32_t cZ, int32_t cA, int32_t 
                     viewAddEffect(nTSprite, kViewEffectShowWeapon);
                 }
                 
-                if (pPlayer->flashEffect && (gView != pPlayer || gViewPos != VIEWPOS_0)) {
+                if (pPlayer->flashEffect && (gView != pPlayer || !firstPerson)) {
                     auto pNTSprite = viewAddEffect(nTSprite, kViewEffectShoot);
                     if (pNTSprite) {
                         POSTURE *pPosture = &pPlayer->pPosture[pPlayer->lifeMode][pPlayer->posture];
@@ -3834,7 +3865,7 @@ void viewProcessSprites(int32_t cX, int32_t cY, int32_t cZ, int32_t cA, int32_t 
                 }
             }
             
-            if (nSprite != gView->pSprite->index || gViewPos != VIEWPOS_0 || (gMirrorDrawing && !VanillaMode())) {
+            if (nSprite != gView->pSprite->index || !firstPerson || (gMirrorDrawing && !VanillaMode())) {
                 if (getflorzofslope(pTSprite->sectnum, pTSprite->x, pTSprite->y) >= cZ)
                 {
                     viewAddEffect(nTSprite, kViewEffectShadow);
@@ -3931,8 +3962,15 @@ void viewProcessSprites(int32_t cX, int32_t cY, int32_t cZ, int32_t cA, int32_t 
 }
 
 int othercameradist = 1280;
-int cameradist = -1;
-int othercameraclock, cameraclock;
+int othercameraclock;
+
+struct ChaseCameraState
+{
+    int distance = -1;
+    int clock = 0;
+};
+
+static ChaseCameraState chaseCamera, demoChaseCamera;
 
 void CalcOtherPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsectnum, int nAng, fix16_t zm)
 {
@@ -3982,7 +4020,8 @@ void CalcOtherPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsec
     pSprite->cstat = bakCstat;
 }
 
-void CalcPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsectnum, int nAng, fix16_t zm)
+static void CalcPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsectnum, int nAng, fix16_t zm,
+                         ChaseCameraState &camera, bool demoChase)
 {
     int vX = mulscale30(-Cos(nAng), 1280);
     int vY = mulscale30(-Sin(nAng), 1280);
@@ -3991,6 +4030,7 @@ void CalcPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsectnum,
     pSprite->cstat &= ~256;
     dassert(*vsectnum >= 0 && *vsectnum < kMaxSectors);
     FindSector(*pX, *pY, *pZ, vsectnum);
+    int const originSector = *vsectnum;
     short nHSector;
     int hX, hY;
     hitscangoal.x = hitscangoal.y = 0x1fffffff;
@@ -4002,29 +4042,40 @@ void CalcPosition(spritetype *pSprite, int *pX, int *pY, int *pZ, int *vsectnum,
     hY = hitdata.xyz.y;
     int dX = hX-*pX;
     int dY = hY-*pY;
-    if (klabs(vX)+klabs(vY) > klabs(dX)+klabs(dY))
+    int const desiredDistance = klabs(vX) + klabs(vY);
+    int const hitDistance = klabs(dX) + klabs(dY);
+    bool const obstructed = demoChase ? nHSector >= 0 && desiredDistance >= hitDistance : desiredDistance > hitDistance;
+    if (obstructed)
     {
         *vsectnum = nHSector;
-        dX -= ksgn(vX)<<6;
-        dY -= ksgn(vY)<<6;
+        dX -= ksgn(vX) * 64;
+        dY -= ksgn(vY) * 64;
         int nDist;
         if (klabs(vX) > klabs(vY))
         {
-            nDist = ClipHigh(divscale16(dX,vX), cameradist);
+            nDist = ClipHigh(divscale16(dX,vX), camera.distance);
         }
         else
         {
-            nDist = ClipHigh(divscale16(dY,vY), cameradist);
+            nDist = ClipHigh(divscale16(dY,vY), camera.distance);
         }
-        cameradist = nDist;
+        camera.distance = demoChase ? ClipLow(nDist, 0) : nDist;
     }
-    *pX += mulscale16(vX, cameradist);
-    *pY += mulscale16(vY, cameradist);
-    *pZ += mulscale16(vZ, cameradist);
-    cameradist = ClipHigh(cameradist+(((int)(totalclock-cameraclock))<<10), 65536);
-    cameraclock = (int)totalclock;
+    *pX += mulscale16(vX, camera.distance);
+    *pY += mulscale16(vY, camera.distance);
+    *pZ += mulscale16(vZ, camera.distance);
+    int const elapsed = (int)(totalclock - camera.clock);
+    int const recovery = demoChase ? ClipRange(elapsed, 0, 64) * 1024 : elapsed << 10;
+    camera.distance = ClipHigh(camera.distance + recovery, 65536);
+    camera.clock = (int)totalclock;
     dassert(*vsectnum >= 0 && *vsectnum < kMaxSectors);
-    FindSector(*pX, *pY, *pZ, vsectnum);
+    if (!FindSector(*pX, *pY, *pZ, vsectnum) && demoChase)
+    {
+        *pX = pos.x;
+        *pY = pos.y;
+        *pZ = pos.z;
+        *vsectnum = originSector;
+    }
     pSprite->cstat = bakCstat;
 }
 
@@ -4042,6 +4093,53 @@ void viewSetMessage(const char *pMessage, const int pal, const MESSAGE_PRIORITY 
     netMessageBroadcast(pMessage, pal, int(priority));
     OSD_Printf("%s\n", pMessage);
     gGameMessageMgr.Add(pMessage, 15, pal, priority);
+}
+
+namespace
+{
+struct KillHudMessage
+{
+    std::string text;
+    uint32_t started = 0;
+};
+
+KillHudMessage killMessage, deathMessage;
+}
+
+void viewSetKillMessage(KillMessageKind kind, const char* text)
+{
+    if (gDedicated || !gShowKillMessages)
+        return;
+    auto& message = kind == KillMessageKind::Death ? deathMessage : killMessage;
+    message.text = text;
+    message.started = timerGetTicks();
+}
+
+void viewClearKillMessages()
+{
+    killMessage.text.clear();
+    deathMessage.text.clear();
+}
+
+static void viewDrawKillMessages()
+{
+    if (!gShowKillMessages || gGameMenuMgr.m_bActive)
+        return;
+
+    uint32_t const now = timerGetTicks();
+    constexpr uint32_t duration = 3000;
+    constexpr int font = 3;
+    int const halfHeight = gFont[font].ySize / 2;
+    if (!killMessage.text.empty() && now - killMessage.started < duration)
+    {
+        viewDrawText(font, killMessage.text.c_str(), 160, 50 - halfHeight, -128, 0, 1, true);
+        viewUpdatePages();
+    }
+    if (!deathMessage.text.empty() && now - deathMessage.started < duration)
+    {
+        viewDrawText(font, deathMessage.text.c_str(), 160, 150 - halfHeight, -128, 7, 1, true);
+        viewUpdatePages();
+    }
 }
 
 void viewDisplayMessage(void)
@@ -4292,15 +4390,32 @@ void viewDrawScreen(bool worldOnly)
     viewUpdateCoopSpectator();
     bool const intermission = netIntermissionActive();
     bool const demoPlayback = gDemo.at1 || netIsDemoPlayback();
+    bool const manualInputDemo = Demo_PlayerIsActive();
+    auto const playbackCamera = worldOnly ? BloodDemoPlayer::Camera::DemoCam : BloodDemoPlayer::camera();
+    bool const firstPerson = viewPlaybackPosition(playbackCamera) == VIEWPOS_0;
+    bool const demoChase = playbackCamera == BloodDemoPlayer::Camera::ThirdPerson;
+    if (!demoChase || demoChaseCamera.clock > (int)totalclock)
+        demoChaseCamera = { 65536, (int)totalclock };
     int nPalette = 0;
     static ClockTicks lastUpdate;
     int defaultHoriz = gCenterHoriz ? 100 : 90;
     bool isCamera = false;
     int nCamScrAng = 0;
+    PLAYER *originalView = nullptr;
 
 #ifdef NOONE_EXTENSIONS
     // The local sound proxy does not hold the camera's rendered view state.
     isCamera = gModernMap && gView != gMe && isViewCamera(gView);
+    if (isCamera && playbackCamera != BloodDemoPlayer::Camera::DemoCam && unsigned(gViewIndex) < kMaxPlayers)
+    {
+        auto &playerView = gPlayer[gViewIndex];
+        if (playerView.pSprite && playerView.pXSprite && unsigned(playerView.pSprite->sectnum) < unsigned(numsectors))
+        {
+            originalView = gView;
+            gView = &playerView;
+            isCamera = false;
+        }
+    }
 #endif
 
 #ifdef USE_OPENGL
@@ -4311,7 +4426,7 @@ void viewDrawScreen(bool worldOnly)
         delta = 0;
     if (!worldOnly)
         lastUpdate = totalclock;
-    if (!worldOnly && !gPaused && (!CGameMenuMgr::m_bActive || gGameOptions.nGameType != kGameTypeSinglePlayer))
+    if (!worldOnly && !manualInputDemo && !gPaused && (!CGameMenuMgr::m_bActive || gGameOptions.nGameType != kGameTypeSinglePlayer))
     {
         // The listen host's world and view history advance on the server tick.
         if (netIsServer())
@@ -4331,15 +4446,17 @@ void viewDrawScreen(bool worldOnly)
     }
     else if (netPredictActive())
     {
-        gInterpolate = netPredictLocalFraction();
-        netPredictBeginRender();
+        auto const &packetDemo = netGetPacketDemoPlayback();
+        bool const still = packetDemo.active && (packetDemo.paused || packetDemo.seeking);
+        gInterpolate = still ? 65536 : netPredictLocalFraction();
+        netPredictBeginRender(still);
     }
     else if (gViewInterpolate)
     {
         CalcInterpolations();
     }
 
-    if (!gPaused && (!CGameMenuMgr::m_bActive || gGameOptions.nGameType != kGameTypeSinglePlayer))
+    if (manualInputDemo || (!gPaused && (!CGameMenuMgr::m_bActive || gGameOptions.nGameType != kGameTypeSinglePlayer)))
         rotatespritesmoothratio = gInterpolate;
     else
         rotatespritesmoothratio = 65536;
@@ -4416,6 +4533,26 @@ void viewDrawScreen(bool worldOnly)
                 v48 = interpolate(predictOld.at18, predict.at18, gInterpolate);
                 gViewSpritePredictLoc.z = interpolate(predictOld.at58, predict.at58, gInterpolate);
             }
+            else if (netPredictActive())
+            {
+                NetPlayerView view;
+                if (netPredictPlayerView(gViewIndex, view))
+                {
+                    cX = view.position.x;
+                    cY = view.position.y;
+                    cZ = view.position.z;
+                    zDelta = view.weaponOffset;
+                    cA = view.angle;
+                    q16horiz = view.horizon;
+                    q16slopehoriz = view.slopeHorizon;
+                    v74 = view.bob.x;
+                    v8c = view.bob.y;
+                    v4c = view.sway.x;
+                    v48 = view.sway.y;
+                    gViewSpritePredictLoc.z = view.spriteZ;
+                    nSectnum = view.sector;
+                }
+            }
             else
             {
                 VIEW *pView = &gPrevView[gViewIndex];
@@ -4442,6 +4579,7 @@ void viewDrawScreen(bool worldOnly)
             q16horiz = fix16_from_float(100.f * tanf(fix16_to_float(q16look) * fPI / 1024.f));
         }
         gViewSpritePredictLoc.x = cX, gViewSpritePredictLoc.y = cY, gViewSpritePredictLoc.ang = cA;
+        gViewSpritePredictSector = int16_t(nSectnum);
         if (!intermission && !worldOnly)
             viewUpdateShake();
         q16horiz += fix16_from_int(shakeHoriz);
@@ -4452,7 +4590,7 @@ void viewDrawScreen(bool worldOnly)
         v4c += shakeBobX;
         v48 += shakeBobY;
         q16horiz += fix16_from_int(mulscale30(0x40000000-Cos(gView->tiltEffect<<2), 30));
-        if (gViewPos == VIEWPOS_0)
+        if (firstPerson)
         {
             if (gViewHBobbing)
             {
@@ -4468,12 +4606,13 @@ void viewDrawScreen(bool worldOnly)
                 q16horiz += q16slopehoriz;
             }
             cZ += fix16_to_int(q16horiz*10);
-            cameradist = -1;
-            cameraclock = (int)totalclock;
+            if (playbackCamera == BloodDemoPlayer::Camera::DemoCam)
+                chaseCamera = { -1, (int)totalclock };
         }
         else
         {
-            CalcPosition(gView->pSprite, (int*)&cX, (int*)&cY, (int*)&cZ, &nSectnum, fix16_to_int(cA), q16horiz);
+            auto &camera = demoChase ? demoChaseCamera : chaseCamera;
+            CalcPosition(gView->pSprite, &cX, &cY, &cZ, &nSectnum, fix16_to_int(cA), q16horiz, camera, demoChase);
         }
         const char bLink = CheckLink((int*)&cX, (int*)&cY, (int*)&cZ, &nSectnum);
         int nTilt;
@@ -4690,7 +4829,7 @@ RORHACK:
         uint32_t const lightCount = realtimeLighting ? viewCollectRealtimeLights(lights, cX, cY, cZ, aoLightSources) : 0;
 #endif
         int bakCstat = gView->pSprite->cstat;
-        if (gViewPos == VIEWPOS_0) // don't render self while in first person view
+        if (firstPerson) // don't render self while in first person view
         {
             gView->pSprite->cstat |= CSTAT_SPRITE_INVISIBLE;
         }
@@ -4804,7 +4943,7 @@ RORHACK:
             }
         }
 #endif
-        if (!worldOnly && gViewPos == VIEWPOS_0)
+        if (!worldOnly && firstPerson)
         {
             if (gAimReticle)
             {
@@ -4843,7 +4982,7 @@ RORHACK:
            
 
         }
-        if (!worldOnly && gViewPos == VIEWPOS_0 && gView->pXSprite->burnTime > 60)
+        if (!worldOnly && firstPerson && gView->pXSprite->burnTime > 60)
         {
             viewBurnTime(gView->pXSprite->burnTime);
         }
@@ -4902,6 +5041,16 @@ RORHACK:
                         cX = interpolate(predictOld.at50, predict.at50, gInterpolate);
                         cY = interpolate(predictOld.at54, predict.at54, gInterpolate);
                         cA = interpolateangfix16(predictOld.at30, predict.at30, gInterpolate);
+                    }
+                    else if (netPredictActive() && !isCamera)
+                    {
+                        NetPlayerView view;
+                        if (netPredictPlayerView(gViewIndex, view))
+                        {
+                            cX = view.position.x;
+                            cY = view.position.y;
+                            cA = view.angle;
+                        }
                     }
                     else
                     {
@@ -4986,6 +5135,8 @@ RORHACK:
     #endif
         viewDrawMapTitle();
         viewDrawAimedPlayerName();
+        if (!intermission)
+            viewDrawKillMessages();
         viewPrintFPS();
         if (gPaused)
         {
@@ -5011,6 +5162,8 @@ RORHACK:
     }
     // Frozen damage/blindness effects must not obscure the final results.
     UpdateDacs(intermission ? 0 : nPalette, intermission);
+    if (originalView)
+        gView = originalView;
 }
 
 bool viewCaptureSavePreview(uint8_t *pixels, int width, int height)

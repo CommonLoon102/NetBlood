@@ -42,6 +42,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "controls.h"
 #include "credits.h"
 #include "demo.h"
+#include "demoplayer.h"
 #include "dude.h"
 #include "endgame.h"
 #include "eventq.h"
@@ -141,6 +142,9 @@ int gQuitRequest;
 bool gPaused;
 bool gSaveGameActive;
 int gCacheMiss;
+
+static bool demoPlayerMenuMusicSuppressed;
+static bool demoPlayerResumeTitleMusic;
 
 int gMenuPicnum = 2518; // default menu picnum
 char gMenuColor = 0;
@@ -556,10 +560,52 @@ void EndLevel(void)
     gViewPos = VIEWPOS_0;
     gViewIndex = myconnectindex;
     gGameMessageMgr.Clear();
+    viewClearKillMessages();
     sndKillAllSounds();
     sfxKillAllSounds();
     ambKillAll();
     seqKillAll();
+}
+
+void DemoPlayerResetTitleWorld()
+{
+    EndLevel();
+    sndStopSong();
+    netResetToSinglePlayer(false);
+    netResetState();
+    gGameStarted = gPaused = false;
+    ready2send = 0;
+    gInput = gNetInput = {};
+    gGameOptions.uGameFlags = kGameFlagNone;
+    VanillaModeUpdate();
+    videoSetViewableArea(0, 0, xdim - 1, ydim - 1);
+    UpdateDacs(0, true);
+}
+
+static void SetDemoPlayerMenuMusicSuppressed(bool suppressed)
+{
+    demoPlayerMenuMusicSuppressed = suppressed;
+    if (suppressed)
+    {
+        char const *const titleSong = gEpisodeInfo[MUS_INTRO / kMaxLevels].levelsInfo[MUS_INTRO % kMaxLevels].Song;
+        demoPlayerResumeTitleMusic = sndIsSongPlaying() && !Bstrcasecmp(titleSong, gGameOptions.zLevelSong);
+        sndStopSong();
+        return;
+    }
+
+    if (demoPlayerResumeTitleMusic && !gGameStarted && !netIsLive())
+        sndPlaySpecialMusicOrNothing(MUS_INTRO);
+    demoPlayerResumeTitleMusic = false;
+}
+
+static void PlayAttractDemo()
+{
+    gDemo.Playback();
+    if (BloodDemoPlayer::isOpen() && !gQuitGame && !gStartNewGame && !netIsLive())
+    {
+        SetDemoPlayerMenuMusicSuppressed(true);
+        DemoPlayerResetTitleWorld();
+    }
 }
 
 int G_TryMapHack(const char* mhkfile)
@@ -828,7 +874,7 @@ void StartLevel(GAMEOPTIONS *pOpt)
     gFrame = 0;
     if (!gDedicated)
     {
-        if (!gDemo.at1)
+        if (!gDemo.at1 && !BloodDemoPlayer::isOpen())
             gGameMenuMgr.Deactivate();
         levelTryPlayMusicOrNothing(pOpt->nEpisode, pOpt->nLevel);
         viewSetMessage("");
@@ -1087,7 +1133,7 @@ void LocalKeys(void)
         case sc_F11:
             break;
         case sc_F12:
-            videoCaptureScreen("blud0000.tga", 0);
+            videoRequestScreenshot("blud0000.png");
             break;
         }
     }
@@ -1226,7 +1272,7 @@ void ProcessFrame(void)
     gFrameClock += kTicsPerFrame;
     netServerCheckLimits();
     if (netIntermissionActive()) return;
-    if ((gGameOptions.uGameFlags&kGameFlagContinuing) && !gStartNewGame)
+    if ((gGameOptions.uGameFlags&kGameFlagContinuing) && !gStartNewGame && !Demo_PlayerIsActive())
     {
         ready2send = 0;
         if (netIsServer())
@@ -1352,6 +1398,7 @@ SWITCH switches[] = {
     { "password", 63, 1 },
     { "itemsstay", 64, 1 },
     { "monsters", 65, 1 },
+    { "autoaimoverride", 66, 1 },
     { NULL, 0, 0 }
 };
 
@@ -1395,7 +1442,8 @@ void PrintHelp(void)
         "-maxplayers [n]\tPlayer limit; Range:1..16; Default:8\n"
         "-timelimit [min]\tMinutes per map; 0 means unlimited (default)\n"
         "-scorelimit [n]\tFrag/team score limit; 0 means unlimited (default)\n"
-        "-autoaim on|off\tForce autoaim for every player; Default:on\n"
+        "-autoaim on|off|hitscan\tSet the server's autoaim mode; Default:off\n"
+        "-autoaimoverride on|off\tAllow clients to change their own autoaim; Default:off\n"
         "-weaponsstay [mode]\tnorespawn|permanent|respawn|markers; Default:permanent\n"
         "-itemsstay [mode]\tnorespawn|respawn|markers; Default:norespawn\n"
         "-monsters [mode]\tnone|spawn|respawn; Default:spawn in coop, none otherwise\n"
@@ -1766,9 +1814,10 @@ void ParseOptions(void)
             if (OptArgc < 1) ThrowError("Missing argument for -password");
             netParsePasswordOption(OptArgv[0]);
             break;
-        case 64: case 65:
+        case 64: case 65: case 66:
         {
-            const char* name = option == 64 ? "itemsstay" : "monsters";
+            static const char* names[] = { "itemsstay", "monsters", "autoaimoverride" };
+            const char* name = names[option - 64];
             if (OptArgc < 1) ThrowError("Missing argument for -%s", name);
             netServerParseOption(name, OptArgv[0]);
             break;
@@ -2088,6 +2137,7 @@ int app_main(int argc, char const * const * argv)
 #endif
 #endif
 
+    bool const debugLog = Bgetenv("NBLOOD_LOG_DEBUG") != nullptr;
 #ifdef __APPLE__
     if (!g_useCwd)
     {
@@ -2097,12 +2147,12 @@ int app_main(int argc, char const * const * argv)
             Bsnprintf(cwd, sizeof(cwd), "%s/Library/Logs/" APPBASENAME ".log", homedir);
         else
             Bstrcpy(cwd, APPBASENAME ".log");
-        OSD_SetLogFile(cwd);
+        OSD_SetLogFile(cwd, debugLog);
         Xfree(homedir);
     }
     else
 #endif
-    OSD_SetLogFile(APPBASENAME ".log");
+    OSD_SetLogFile(APPBASENAME ".log", debugLog);
 
     OSD_SetFunctions(NULL,
                      NULL,
@@ -2184,7 +2234,7 @@ int app_main(int argc, char const * const * argv)
     {
         G_CleanupSearchPaths();
 
-        if (pINISelected && strcmp(pINISelected->zName, "CRYPTIC.INI"))
+        if (pINISelected && Bstrcasecmp(pINISelected->zName, "CRYPTIC.INI"))
             removesearchpaths_withuser(SEARCHPATH_CRYPTIC);
     }
 
@@ -2400,12 +2450,12 @@ RESTART:
         keyFlushScans();
     }
     else if (gDemo.at1 && !bAddUserMap && !bNoDemo)
-        gDemo.Playback();
-    if (gDemo.nDemosFound > 0)
+        PlayAttractDemo();
+    if (gDemo.nDemosFound > 0 && !BloodDemoPlayer::isOpen())
         gGameMenuMgr.Deactivate();
     if (netIsServer() && !gGameStarted)
         StartLevel(&gGameOptions);
-    if (!bAddUserMap && !gGameStarted && !netIsLive())
+    if (!bAddUserMap && !gGameStarted && !netIsLive() && !BloodDemoPlayer::isOpen())
     {
         gGameMenuMgr.Push(&menuMain, -1);
         if (gGameOptions.nGameType != kGameTypeSinglePlayer)
@@ -2421,6 +2471,22 @@ RESTART:
             gRestartGame = false;
             gQuitGame = true;
             break;
+        }
+        bool const demoPlayerOpen = BloodDemoPlayer::isOpen();
+        if (demoPlayerOpen != demoPlayerMenuMusicSuppressed)
+        {
+            SetDemoPlayerMenuMusicSuppressed(demoPlayerOpen);
+            if (!demoPlayerOpen && !gGameStarted && !netIsLive() && !gDemo.at0
+                && !bAddUserMap && !bNoDemo && gDemo.nDemosFound > 0 && gDemo.SetupPlayback(nullptr))
+            {
+                PlayAttractDemo();
+                continue;
+            }
+        }
+        if (Demo_PlayerOpenPending())
+        {
+            gDemo.PlayPlayer();
+            continue;
         }
         discordPresencePump();
         discordPresenceApplyPendingJoin();
@@ -3433,6 +3499,12 @@ bool fileExistsRFF(int id, const char *ext) {
 
 int sndTryPlaySpecialMusic(int nMusic)
 {
+    if (nMusic == MUS_INTRO && demoPlayerMenuMusicSuppressed)
+    {
+        if (MusicToggle)
+            demoPlayerResumeTitleMusic = true;
+        return 0;
+    }
     int nEpisode = nMusic/kMaxLevels;
     int nLevel = nMusic%kMaxLevels;
     if (!sndPlaySong(gEpisodeInfo[nEpisode].levelsInfo[nLevel].Song, true))

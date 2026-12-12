@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "controls.h"
 #include "netscoreboard.h"
 #include "playerlimits.h"
+#include <string>
 
 enum PACKETMODE {
     PACKETMODE_0 = 0,
@@ -118,7 +119,7 @@ extern PKT_STARTGAME gPacketStartGame;
 
 
 void netResetState(void);
-void netResetToSinglePlayer(void);
+void netResetToSinglePlayer(bool resetMenu = true);
 void netBroadcastMessage(int nPlayer, const char *pzMessage);
 bool netTeamChatAvailable();
 bool netSendChat(const char* text, bool teamOnly);
@@ -136,7 +137,7 @@ void netGetInput(void);
 void netPlayerQuit(int nPlayer);
 void netUpdate(void);
 void netDeinitialize(void);
-void netBroadcastNewGame(int coopLives);
+void netBroadcastNewGame(int coopLives, int autoAim, bool allowAutoAimOverride);
 
 // Authoritative protocol lifecycle; offline FIFO/demo behavior is unchanged.
 extern int gNetPacketCopies;
@@ -146,6 +147,10 @@ bool netIsServer();
 bool netIsClient();
 // Remains true while displaying the final frame after a packet demo ends.
 bool netIsDemoPlayback();
+int netLocalAutoAim();
+bool netCanOverrideAutoAim();
+int netLocalAutoAimOverride();
+bool netSetLocalAutoAimOverride(int mode);
 // Authoritative Bloodbath permissions; offline and other game modes allow both.
 bool netAllowHolsterWeapon();
 bool netAllowChaseView();
@@ -177,12 +182,32 @@ void netClientPump();
 void netDrawConnectionStatus();
 void netPrintStatus();
 void netDisconnect();
+bool netIsPacketDemoExtension(const char *extension);
 bool netStartPacketRecording(const char *path);
 void netStopPacketRecording();
 bool netStartPacketPlayback(const char *path);
 bool netDemoReplayPacket(const uint8_t *data, size_t size);
 
-void netBroadcastEvent(const uint8_t *data, size_t size);
+struct NetDemoPlayback
+{
+    bool active = false;
+    bool paused = false;
+    bool seeking = false;
+    uint64_t position = 0;
+    uint64_t duration = 0;
+    uint32_t tickRate = 30;
+    double speed = 1.;
+    std::string error;
+};
+bool netCanPlayPacketDemos();
+bool netOpenPacketDemo(const char *path, std::string &error);
+void netClosePacketDemo();
+NetDemoPlayback const &netGetPacketDemoPlayback();
+void netSetPacketDemoPaused(bool paused);
+void netSetPacketDemoSpeed(double speed);
+void netSeekPacketDemo(uint64_t position);
+
+void netSendEvent(const uint8_t* data, size_t size, int target = -1);
 bool netInServerTick();
 uint32_t netAppliedCommandSequence(int player);
 struct NetLagCompensationTime;
@@ -196,4 +221,10 @@ void netListVoteMaps();
 void netPrintVoteStatus();
 int netDrawMapVote(int y);
 const netscoreboard::State& netGetScoreboard();
+struct NetScoreboardLimits
+{
+    int remainingSeconds = -1; // No active time limit.
+    uint32_t scoreLimit = 0;
+};
+NetScoreboardLimits netGetScoreboardLimits();
 bool netScoreboardRowIsLocal(const netscoreboard::Row& row);

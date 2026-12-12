@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "music.h"
 #include "blood.h"
 #include "demo.h"
+#include "demoplayer.h"
 #include "config.h"
 #include "gamemenu.h"
 #include "globals.h"
@@ -61,6 +62,7 @@ void SetCDVol(CGameMenuItemSlider *);
 void SetMonoStereo(CGameMenuItemZBool *);
 void SetCrosshair(CGameMenuItemZBool *);
 void SetCenterHoriz(CGameMenuItemZBool *);
+void SetShowKillMessages(CGameMenuItemZBool *);
 void SetShowPlayerNames(CGameMenuItemZBool *);
 void SetShowWeapons(CGameMenuItemZCycle *);
 
@@ -231,12 +233,13 @@ CGameMenuItemQAV itemHelp5QAV("", 3, 160, 100, "HELP5", false, true);
 CGameMenuItemTitle itemMainTitle(gGameTitle, 1, 160, 20, 2038);
 CGameMenuItemChain itemMain1("NEW GAME", 1, 0, 45, 320, 1, &menuEpisode, -1, NULL, 0);
 //CGameMenuItemChain itemMain2("PLAY ONLINE", 1, 0, 65, 320, 1, &menuPlayOnline, -1, NULL, 0);
-CGameMenuItemChain itemMain2("MULTIPLAYER", 1, 0, 65, 320, 1, &menuNetwork, -1, NULL, 0);
-CGameMenuItemChain itemMain3("OPTIONS", 1, 0, 85, 320, 1, &menuOptions, -1, NULL, 0);
-CGameMenuItemChain itemMain4("LOAD GAME", 1, 0, 105, 320, 1, &menuLoadGame, -1, NULL, 0);
-CGameMenuItemChain itemMain5("HELP", 1, 0, 125, 320, 1, &menuOrder, -1, NULL, 0);
-CGameMenuItemChain itemMain6("CREDITS", 1, 0, 145, 320, 1, &menuCredits, -1, NULL, 0);
-CGameMenuItemChain itemMain7("QUIT", 1, 0, 165, 320, 1, &menuQuit, -1, NULL, 0);
+CGameMenuItemChain itemMain2("MULTIPLAYER", 1, 0, 62, 320, 1, &menuNetwork, -1, NULL, 0);
+CGameMenuItemChain itemMainPlayDemo("OPEN DEMO", 1, 0, 79, 320, 1, BloodDemoPlayer::menu(), -1, nullptr, 0);
+CGameMenuItemChain itemMain3("OPTIONS", 1, 0, 96, 320, 1, &menuOptions, -1, NULL, 0);
+CGameMenuItemChain itemMain4("LOAD GAME", 1, 0, 113, 320, 1, &menuLoadGame, -1, NULL, 0);
+CGameMenuItemChain itemMain5("HELP", 1, 0, 130, 320, 1, &menuOrder, -1, NULL, 0);
+CGameMenuItemChain itemMain6("CREDITS", 1, 0, 147, 320, 1, &menuCredits, -1, NULL, 0);
+CGameMenuItemChain itemMain7("QUIT", 1, 0, 164, 320, 1, &menuQuit, -1, NULL, 0);
 
 CGameMenuItemTitle itemMainSaveTitle(gGameTitle, 1, 160, 20, 2038);
 CGameMenuItemChain itemMainSave1("NEW GAME", 1, 0, 45, 320, 1, &menuEpisode, -1, NULL, 0);
@@ -341,19 +344,22 @@ CGameMenuItemTitle itemNetStartUserMapTitle("USER MAP", 1, 160, 20, 2038);
 CGameMenuFileSelect menuMultiUserMap("", 3, 0, 0, 0, "./", "*.map", zUserMapName);
 
 CGameMenuItemMultiplayerTitle itemNetStartTitle("MULTIPLAYER", 1, 160, 20, 2038);
-CGameMenuItemZCycle itemNetStart1("GAME:", 3, 66, 50, 180, 0, UpdateNetStartLives, zNetGameTypes, 3, 0);
-CGameMenuItemZCycle itemNetStart2("EPISODE:", 3, 66, 60, 180, 0, SetupNetLevels, NULL, 0, 0);
-CGameMenuItemZCycle itemNetStart3("LEVEL:", 3, 66, 70, 180, 0, ClearUserMapNameOnLevelChange, NULL, 0, 0);
-CGameMenuItemZCycle itemNetStart4("DIFFICULTY:", 3, 66, 80, 180, 0, 0, zDiffStrings, 5, 0);
-CGameMenuItemZCycle itemNetStart5("MONSTERS:", 3, 66, 90, 180, 0, 0, zMonsterStrings, 3, 0);
-CGameMenuItemZCycle itemNetStart6("WEAPONS:", 3, 66, 100, 180, 0, 0, zWeaponStrings, 4, 0);
-CGameMenuItemZCycle itemNetStart7("ITEMS:", 3, 66, 110, 180, 0, 0, zItemStrings, 3, 0);
-CGameMenuItemZBool itemNetStart8("FRIENDLY FIRE:", 3, 66, 120, 180, true, 0, NULL, NULL);
-static CGameMenuItemSlider itemNetStartLives("NUMBER OF LIVES:", 3, 66, 130, 180, 3, 0, 10, 1, NULL, -1, -1, kMenuSliderValue);
-CGameMenuItemZCycle itemNetStart9("PLAYER KEYS:", 3, 66, 140, 180, 0, 0, zPlayerKeysStrings, 3, 0);
-CGameMenuItemZBool itemNetStart10("V1.0x WEAPONS BALANCE:", 3, 66, 150, 180, false, 0, NULL, NULL);
-CGameMenuItemChain itemNetStart11("USER MAP", 3, 66, 160, 180, 0, &menuMultiUserMaps, 0, NULL, 0);
-CGameMenuItemChain itemNetStart12("START GAME", 1, 66, 175, 280, 0, 0, -1, StartNetGame, 0);
+CGameMenuItemZCycle itemNetStart1("GAME:", 3, 66, 40, 180, 0, UpdateNetStartLives, zNetGameTypes, 3, 0);
+CGameMenuItemZCycle itemNetStart2("EPISODE:", 3, 66, 50, 180, 0, SetupNetLevels, NULL, 0, 0);
+CGameMenuItemZCycle itemNetStart3("LEVEL:", 3, 66, 60, 180, 0, ClearUserMapNameOnLevelChange, NULL, 0, 0);
+CGameMenuItemZCycle itemNetStart4("DIFFICULTY:", 3, 66, 70, 180, 0, 0, zDiffStrings, 5, 0);
+CGameMenuItemZCycle itemNetStart5("MONSTERS:", 3, 66, 80, 180, 0, 0, zMonsterStrings, 3, 0);
+CGameMenuItemZCycle itemNetStart6("WEAPONS:", 3, 66, 90, 180, 0, 0, zWeaponStrings, 4, 0);
+CGameMenuItemZCycle itemNetStart7("ITEMS:", 3, 66, 100, 180, 0, 0, zItemStrings, 3, 0);
+CGameMenuItemZBool itemNetStart8("FRIENDLY FIRE:", 3, 66, 110, 180, true, 0, NULL, NULL);
+static CGameMenuItemSlider itemNetStartLives("NUMBER OF LIVES:", 3, 66, 120, 180, 3, 0, 10, 1, NULL, -1, -1, kMenuSliderValue);
+CGameMenuItemZCycle itemNetStart9("PLAYER KEYS:", 3, 66, 130, 180, 0, 0, zPlayerKeysStrings, 3, 0);
+CGameMenuItemZBool itemNetStart10("V1.0x WEAPONS BALANCE:", 3, 66, 140, 180, false, 0, NULL, NULL);
+static const char* zNetAutoAimStrings[] = { "OFF", "ON", "HITSCAN ONLY" };
+static CGameMenuItemZCycle itemNetStartAutoAim("AUTO AIM:", 3, 66, 150, 180, 0, nullptr, zNetAutoAimStrings, ARRAY_SSIZE(zNetAutoAimStrings), 0);
+static CGameMenuItemZBool itemNetStartAllowAutoAimOverride("ALLOW AUTO AIM OVERRIDE:", 3, 66, 160, 180, false, nullptr, nullptr, nullptr);
+CGameMenuItemChain itemNetStart11("USER MAP", 3, 66, 170, 180, 0, &menuMultiUserMaps, 0, NULL, 0);
+CGameMenuItemChain itemNetStart12("START GAME", 1, 66, 180, 280, 0, 0, -1, StartNetGame, 0);
 
 CGameMenuItemText itemLoadingText("LOADING...", 1, 160, 100, 1);
 
@@ -430,9 +436,10 @@ CGameMenu menuOptionsControl;
 
 void SetupOptionsSound(CGameMenuItemChain *pItem);
 void SetupPollJoystick(CGameMenuItemChain *pItem);
+static void SetupOptionsGame(CGameMenuItemChain *pItem);
 
 CGameMenuItemTitle itemOptionsTitle("OPTIONS", 1, 160, 20, 2038);
-CGameMenuItemChain itemOptionsChainGame("GAME SETUP", 1, 0, 50, 320, 1, &menuOptionsGame, -1, NULL, 0);
+CGameMenuItemChain itemOptionsChainGame("GAME SETUP", 1, 0, 50, 320, 1, &menuOptionsGame, -1, SetupOptionsGame, 0);
 CGameMenuItemChain itemOptionsChainDisplay("DISPLAY SETUP", 1, 0, 70, 320, 1, &menuOptionsDisplay, -1, NULL, 0);
 CGameMenuItemChain itemOptionsChainSound("SOUND SETUP", 1, 0, 90, 320, 1, &menuOptionsSound, -1, SetupOptionsSound, 0);
 CGameMenuItemChain itemOptionsChainPlayer("PLAYER SETUP", 1, 0, 110, 320, 1, &menuOptionsPlayer, -1, NULL, 0);
@@ -443,8 +450,10 @@ const char *pzAutoAimStrings[] = {
     "NEVER",
     "ALWAYS",
     "HITSCAN ONLY",
-    "PITCHFORK ONLY"
+    "PITCHFORK ONLY",
+    "USE SERVER SETTING"
 };
+static constexpr int kAutoAimServerSettingIndex = ARRAY_SSIZE(pzAutoAimStrings) - 1;
 
 const char *pzWeaponSwitchStrings[] = {
     "NEVER",
@@ -467,6 +476,7 @@ void SetWeaponSwitch(CGameMenuItemZCycle *pItem);
 
 CGameMenuItemTitle itemOptionsGameTitle("GAME SETUP", 1, 160, 20, 2038);
 
+CGameMenuItemZBool itemOptionsGameBoolShowKillMessages("SHOW KILL MESSAGES:", 3, 66, 50, 180, gShowKillMessages, SetShowKillMessages, NULL, NULL);
 CGameMenuItemZBool itemOptionsGameBoolShowPlayerNames("SHOW PLAYER NAMES:", 3, 66, 60, 180, gShowPlayerNames, SetShowPlayerNames, NULL, NULL);
 CGameMenuItemZCycle itemOptionsGameShowWeapons("SHOW WEAPONS:", 3, 66, 70, 180, 0, SetShowWeapons, pzShowWeaponStrings, ARRAY_SSIZE(pzShowWeaponStrings), 0);
 CGameMenuItemZBool itemOptionsGameBoolSlopeTilting("SLOPE TILTING:", 3, 66, 80, 180, gSlopeTilting, SetSlopeTilting, NULL, NULL);
@@ -1136,6 +1146,7 @@ void SetupMainMenu(void)
         itemMain1.at28 = -1;
     }
     menuMain.Add(&itemMain2, false);
+    menuMain.Add(&itemMainPlayDemo, false);
     menuMain.Add(&itemMain3, false);
     menuMain.Add(&itemMain4, false);
     menuMain.Add(&itemMain5, false);
@@ -1193,6 +1204,8 @@ void SetupNetStartMenu(void)
     menuNetStart.Add(&itemNetStartLives, false);
     menuNetStart.Add(&itemNetStart9, false);
     menuNetStart.Add(&itemNetStart10, false);
+    menuNetStart.Add(&itemNetStartAutoAim, false);
+    menuNetStart.Add(&itemNetStartAllowAutoAimOverride, false);
     menuNetStart.Add(&itemNetStart11, false);
     menuNetStart.Add(&itemNetStart12, false);
     menuMultiUserMaps.Add(&itemNetStartUserMapTitle, true);
@@ -1399,6 +1412,7 @@ void SetupOptionsMenu(void)
     menuOptions.Add(&itemBloodQAV, false);
 
     menuOptionsGame.Add(&itemOptionsGameTitle, false);
+    menuOptionsGame.Add(&itemOptionsGameBoolShowKillMessages, false);
     menuOptionsGame.Add(&itemOptionsGameBoolShowPlayerNames, true);
     menuOptionsGame.Add(&itemOptionsGameShowWeapons, false);
     menuOptionsGame.Add(&itemOptionsGameBoolSlopeTilting, false);
@@ -1790,6 +1804,7 @@ void SetupMenus(void)
     SetupSoundsMenu();
     SetupDifficultyMenu();
     SetupEpisodeMenu();
+    BloodDemoPlayer::setup();
     SetupMainMenu();
     SetupMainMenuWithSave();
     SetupNetStartMenu();
@@ -1812,16 +1827,20 @@ void UpdateNetworkMenus(void)
     itemMain1.at24 = itemMainSave1.at24 = server ? &menuNetStart : &menuEpisode;
     itemMain1.at28 = itemMainSave1.at28 = server ? 2 : -1;
     itemMain1.bEnable = itemMainSave1.bEnable = !client;
+    itemMainPlayDemo.bEnable = !netIsLive();
     itemMain4.bEnable = itemMainSave3.bEnable = itemMainSave4.bEnable = !netIsLive();
     itemNetworkHost.bEnable = itemNetworkHostHost.bEnable = !client;
     CGameMenuItem *const serverSettings[] = { &itemNetStart1, &itemNetStart2, &itemNetStart3, &itemNetStart4,
         &itemNetStart5, &itemNetStart6, &itemNetStart7, &itemNetStart8, &itemNetStart9, &itemNetStart10,
-        &itemNetStart11, &itemNetStart12 };
+        &itemNetStartAutoAim, &itemNetStartAllowAutoAimOverride, &itemNetStart11, &itemNetStart12 };
     for (auto *item : serverSettings)
         item->bEnable = !client;
     UpdateNetStartLives(&itemNetStart1);
-    itemOptionsGameCycleAutoAim.bEnable = !client;
-    itemOptionsGameCycleAutoAim.m_nFocus = client ? gProfile[myconnectindex].nAutoAim : gAutoAim;
+    bool const canOverrideAutoAim = netCanOverrideAutoAim();
+    itemOptionsGameCycleAutoAim.bEnable = canOverrideAutoAim || !netIsLive();
+    itemOptionsGameCycleAutoAim.m_nItems = canOverrideAutoAim ? ARRAY_SSIZE(pzAutoAimStrings) : kAutoAimServerSettingIndex;
+    int const autoAim = canOverrideAutoAim ? netLocalAutoAimOverride() : netLocalAutoAim();
+    itemOptionsGameCycleAutoAim.m_nFocus = autoAim < 0 ? kAutoAimServerSettingIndex : autoAim;
     itemOptionsGameBoolWeaponsV10X.bEnable = itemOptionsGameBoolVanillaMode.bEnable = !netIsLive();
     itemOptionsGameBoolWeaponsV10X.at20 = client ? gGameOptions.weaponsV10x : gWeaponsV10x;
     itemOptionsGameBoolVanillaMode.at20 = netIsLive() ? false : gVanilla;
@@ -1829,7 +1848,7 @@ void UpdateNetworkMenus(void)
 
 bool CanOpenGameMenu(CGameMenu const *pMenu)
 {
-    if (netIsLive() && (pMenu == &menuSaveGame || pMenu == &menuLoadGame))
+    if (netIsLive() && (pMenu == &menuSaveGame || pMenu == &menuLoadGame || pMenu == BloodDemoPlayer::menu()))
         return false;
     if (netIsClient() && (pMenu == &menuEpisode || pMenu == &menuDifficulty || pMenu == &menuDifficultyCustom
         || pMenu == &menuUserMap || pMenu == &menuNetStart || pMenu == &menuMultiUserMaps
@@ -1899,6 +1918,16 @@ void SetVanillaMode(CGameMenuItemZBool* pItem)
         viewSetMessage("Vanilla mode is disabled for multiplayer");
 }
 ////
+
+static void SetupOptionsGame(CGameMenuItemChain *)
+{
+    itemOptionsGameBoolShowKillMessages.at20 = gShowKillMessages;
+}
+
+void SetShowKillMessages(CGameMenuItemZBool *pItem)
+{
+    gShowKillMessages = pItem->at20;
+}
 
 void SetShowPlayerNames(CGameMenuItemZBool *pItem)
 {
@@ -1995,9 +2024,12 @@ void SetJoystickRumble(CGameMenuItemZBool *pItem)
 
 void SetAutoAim(CGameMenuItemZCycle *pItem)
 {
-    if (netIsClient())
+    if (netIsLive())
     {
-        pItem->m_nFocus = gProfile[myconnectindex].nAutoAim;
+        int const mode = pItem->m_nFocus == kAutoAimServerSettingIndex ? -1 : pItem->m_nFocus;
+        if (netSetLocalAutoAimOverride(mode))
+            return;
+        pItem->m_nFocus = netLocalAutoAim();
         viewSetMessage("Auto aim is controlled by the server");
         return;
     }
@@ -2968,7 +3000,11 @@ void NetworkHostGame(CGameMenuItemChain *pItem)
     UpdateNetworkMenus();
     gGameMenuMgr.Deactivate();
     if (netIsServer())
+    {
+        itemNetStartAutoAim.SetTextIndex(0);
+        itemNetStartAllowAutoAimOverride.at20 = false;
         gGameMenuMgr.Push(&menuNetStart, 1);
+    }
 }
 
 void NetworkJoinGame(CGameMenuItemChain *pItem)
@@ -3253,7 +3289,7 @@ void StartNetGame(CGameMenuItemChain *pItem)
 
     gGameOptions.nGameType = gPacketStartGame.gameType;
     gGameOptions.uGameFlags = kGameFlagNone;
-    netBroadcastNewGame(itemNetStartLives.nValue);
+    netBroadcastNewGame(itemNetStartLives.nValue, itemNetStartAutoAim.m_nFocus, itemNetStartAllowAutoAimOverride.at20);
     gStartNewGame = 1;
     gGameMenuMgr.Deactivate();
 }

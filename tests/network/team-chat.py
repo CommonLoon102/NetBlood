@@ -14,12 +14,13 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 
 from cinematics import capture_window, focus_window
-from run import Failure, Game, build_driver, inspect_demo, play_demo, records, require
+from run import Failure, Game, build_driver, inspect_demo, play_demo, read_demo_records, records, require
 
 
 def free_port():
@@ -136,8 +137,11 @@ def main():
                     launch_arguments=options, initial_files=files,
                     renderer=None if dedicated else args.listen_renderer)
         games.append(game)
-        game.wait(lambda text: "NET server_tick=" in text and
+        game.wait(lambda text: "NET server_tick=" in text and "NET server snapshot=" in text and
                   (not dedicated or "Dedicated server running:" in text), "running server", args.timeout)
+        console = game.console()
+        require("NET server_tick=" not in console and "NET server snapshot=" not in console,
+                f"{name}: server statistics leaked from the debug log to the console")
         if not dedicated:
             command(game, 'bind T "gamefunc_Send_Message"')
         return game, port
@@ -148,6 +152,8 @@ def main():
         games.append(game)
         game.wait(lambda text: "NET client map loaded " in text and "NET client slot=" in text,
                   "authoritative client snapshot", args.timeout)
+        require("NET client slot=" not in game.console(),
+                f"{name}: client snapshots leaked from the debug log to the console")
         require(records(game.text(), "NET welcome ")[-1]["slot"] == str(slot), f"{name}: unexpected slot")
         command(game, 'bind T "gamefunc_Send_Message"')
         return game
@@ -171,8 +177,12 @@ def main():
             require(len(matches) == 1 and matches[0]["team_chat"] == team and matches[0]["chat_sender"] == sender,
                     f"{demo['path']}: missing, duplicate or mislabeled recorded chat {text!r}: {matches}")
         data = Path(demo["path"]).read_bytes()
+        offset = 20 + struct.unpack_from("<I", data, 12)[0]
+        decoded = read_demo_records(data, offset)
         for text in forbidden:
-            require(text.encode() not in data, f"{demo['path']}: private text leaked through a chat/event/demo record")
+            encoded = text.encode()
+            require(encoded not in data[:offset] and encoded not in decoded,
+                    f"{demo['path']}: private text leaked through a chat/event/demo record")
         return chats
 
     def stop_all(current):

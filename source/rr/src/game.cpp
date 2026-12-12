@@ -24,6 +24,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 #include "duke3d.h"
 #include "rnet.h"
+#include "rnet_prediction.h"
+#include "rnet_snapshot.h"
 #include "rnet_content.h"
 #include "rnet_rules.h"
 #include "rnet_social.h"
@@ -41,6 +43,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "savegame.h"
 #include "anim.h"
 #include "demo.h"
+#include "demoplayer.h"
 #include "input.h"
 #include "colmatch.h"
 #include "cheats.h"
@@ -115,6 +118,7 @@ int32_t ticrandomseed;
 GAME_STATIC GAME_INLINE int32_t G_MoveLoop(void);
 
 int32_t hud_showmapname = 1;
+int32_t hud_killmessages = 1;
 
 int32_t g_levelTextTime = 0;
 
@@ -468,7 +472,8 @@ static void M32_drawdebug(void)
 #endif
 
 
-static int32_t G_DoThirdPerson(const DukePlayer_t *pp, vec3_t *vect, int16_t *vsectnum, int16_t ang, int16_t horiz)
+static int32_t G_DoThirdPerson(const DukePlayer_t *pp, vec3_t *vect, int16_t *vsectnum, int16_t ang, int16_t horiz,
+                               int32_t &distance, int32_t &clock, int32_t now)
 {
     spritetype *sp = &sprite[pp->i];
     int32_t i, hx, hy;
@@ -481,21 +486,22 @@ static int32_t G_DoThirdPerson(const DukePlayer_t *pp, vec3_t *vect, int16_t *vs
         (horiz-100) * 128
     };
 
-    updatesectorz(vect->x,vect->y,vect->z,vsectnum);
+    int16_t cameraSector = *vsectnum;
+    updatesectorz(vect->x, vect->y, vect->z, &cameraSector);
+    if (cameraSector < 0)
+        return -1;
 
     sp->cstat &= ~0x101;
-    hitscan(vect, *vsectnum, n.x,n.y,n.z, &hit, CLIPMASK1);
+    hitscan(vect, cameraSector, n.x, n.y, n.z, &hit, CLIPMASK1);
     sp->cstat = bakcstat;
-
-    if (*vsectnum < 0)
-        return -1;
 
     hx = hit.x-(vect->x);
     hy = hit.y-(vect->y);
 
-    if (klabs(n.x)+klabs(n.y) > klabs(hx)+klabs(hy))
+    // The full chase distance may end exactly at a wall. Apply clearance there too.
+    if (klabs(n.x)+klabs(n.y) >= klabs(hx)+klabs(hy))
     {
-        *vsectnum = hit.sect;
+        cameraSector = hit.sect;
 
         if (hit.wall >= 0)
         {
@@ -519,18 +525,27 @@ static int32_t G_DoThirdPerson(const DukePlayer_t *pp, vec3_t *vect, int16_t *vs
             i = divscale16(hx,n.x);
         else i = divscale16(hy,n.y);
 
-        if (i < CAMERADIST)
-            CAMERADIST = i;
+        if (i < distance)
+            distance = max(i, 0);
     }
 
-    vect->x += mulscale16(n.x,CAMERADIST);
-    vect->y += mulscale16(n.y,CAMERADIST);
-    vect->z += mulscale16(n.z,CAMERADIST);
+    vec3_t const camera = { vect->x + mulscale16(n.x, distance),
+                           vect->y + mulscale16(n.y, distance),
+                           vect->z + mulscale16(n.z, distance) };
+    updatesectorz(camera.x, camera.y, camera.z, &cameraSector);
+    if (cameraSector < 0)
+    {
+        distance = 0;
+        clock = now;
+        return -1;
+    }
 
-    CAMERADIST = min(CAMERADIST+(((int32_t) totalclock-CAMERACLOCK)<<10),65536);
-    CAMERACLOCK = (int32_t) totalclock;
+    int32_t const elapsed = clamp(int64_t(now) - clock, 0, 64);
+    distance = min(distance + (elapsed << 10), 65536);
+    clock = now;
 
-    updatesectorz(vect->x,vect->y,vect->z,vsectnum);
+    *vect = camera;
+    *vsectnum = cameraSector;
 
     return 0;
 }
@@ -1240,16 +1255,38 @@ static struct
     int16_t visibility = kNoExplosionFlash;
 } g_networkExplosionFlash;
 
+static fix16_t G_InterpolatedPlayerAngle(DukePlayer_t const& player, int ratio)
+{
+    return player.oq16ang + mulscale16(((player.q16ang + F16(1024) - player.oq16ang) & 0x7ffffff) - F16(1024), ratio);
+}
+
+static bool g_renderDemoFirstPerson, g_renderDemoThirdPerson;
+
 void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
 {
     DukePlayer_t *const pPlayer = g_player[playerNum].ps;
     bool const network = rnet::active();
+    bool const firstPerson = demoPlayer::useFirstPersonView();
+    bool const demoChase = demoPlayer::useThirdPersonView();
+    bool const overrideCamera = firstPerson || demoChase;
+    int const cameraSprite = overrideCamera ? -1 : ud.camerasprite;
+    bool const playerCamera = overrideCamera || pPlayer->newowner < 0;
+    bool const thirdPerson = demoChase || (!firstPerson && pPlayer->over_shoulder_on);
+
+    static struct
+    {
+        bool active;
+        uint32_t map;
+        int32_t distance, clock;
+    } demoChaseCamera;
+    if (!demoChase)
+        demoChaseCamera.active = false;
 
 #ifdef USE_OPENGL
     // Early exits, mirrors and security cameras must never inherit the previous
     // view's stencil mask or camera transform.
     polymost_cancelAmbientOcclusion();
-    G_WorldEffects worldEffects(ud.camerasprite < 0 && pPlayer->newowner < 0 && !REALITY);
+    G_WorldEffects worldEffects(cameraSprite < 0 && playerCamera && !REALITY);
 #endif
 
     int viewingRange = viewingrange;
@@ -1287,7 +1324,14 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
         pub = 0;
     }
 
-    if (ud.overhead_on == 2 || ud.show_help || (pPlayer->cursectnum == -1 && videoGetRenderMode() != REND_CLASSIC))
+    // Security cameras replace the player's position and angle during simulation.
+    // The physical player sprite still marks the view from the player's body.
+    bool const usePlayerBody = overrideCamera && pPlayer->newowner >= 0;
+    if (usePlayerBody && (unsigned)pPlayer->i >= MAXSPRITES)
+        return;
+    int16_t const viewSector = usePlayerBody ? sprite[pPlayer->i].sectnum : pPlayer->cursectnum;
+    if (ud.overhead_on == 2 || ud.show_help || (overrideCamera && (unsigned)viewSector >= (unsigned)numsectors)
+        || (viewSector == -1 && videoGetRenderMode() != REND_CLASSIC))
         return;
 
     if (r_usenewaspect)
@@ -1300,6 +1344,12 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
         smoothRatio = 65536;
     else
         smoothRatio = calc_smoothratio(totalclock, ototalclock);
+
+    // The local client predicts its position and pitch below. Roll and head
+    // bob come from the snapshots for every player, including the local one.
+    bool const snapshotView = rnet::playback() || rnet::client();
+    int const cameraRatio = snapshotView && !ud.pause_on && pPlayer->on_crane < 0
+        ? rnet::snapshotInterpolationFraction() : smoothRatio;
 
     bool const fogVisibility = RRRA && g_fogType;
     int playerVis = pPlayer->visibility;
@@ -1319,21 +1369,27 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
 
     g_visibility        = (playerVis <= 0) ? 0 : (int32_t)(playerVis * (numplayers > 1 ? 1.f : r_ambientlightrecip));
 
-    CAMERA(sect) = pPlayer->cursectnum;
+    CAMERA(sect) = viewSector;
 
     G_DoInterpolations(smoothRatio);
+    rnet::WorldInterpolation world(rnet::snapshotInterpolationFraction(), g_interpolationLock == 1 && snapshotView && rnet::inGame());
+    bool const previousDemoFirstPerson = g_renderDemoFirstPerson;
+    bool const previousDemoThirdPerson = g_renderDemoThirdPerson;
+    g_renderDemoFirstPerson = g_renderDemoThirdPerson = false;
     G_AnimateCamSprite(smoothRatio);
+    g_renderDemoFirstPerson = firstPerson;
+    g_renderDemoThirdPerson = demoChase;
 
-    if (ud.camerasprite >= 0)
+    if (cameraSprite >= 0)
     {
-        spritetype *const pSprite = &sprite[ud.camerasprite];
+        spritetype *const pSprite = &sprite[cameraSprite];
 
         // XXX: what?
         if (pSprite->yvel < 0) pSprite->yvel = -100;
         else if (pSprite->yvel > 199) pSprite->yvel = 300;
 
-        CAMERA(q16ang) = fix16_from_int(actor[ud.camerasprite].tempang
-                                      + mulscale16(((pSprite->ang + 1024 - actor[ud.camerasprite].tempang) & 2047) - 1024, smoothRatio));
+        CAMERA(q16ang) = fix16_from_int(actor[cameraSprite].tempang
+                                      + mulscale16(((pSprite->ang + 1024 - actor[cameraSprite].tempang) & 2047) - 1024, smoothRatio));
 
 #ifdef LEGACY_ROR
         if (!RR)
@@ -1363,7 +1419,7 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
 
         if (RRRA && pPlayer->drug_mode > 0)
         {
-            while (pPlayer->drug_timer < totalclock && !(pPlayer->gm & MODE_MENU) && !ud.pause_on)
+            while (ud.camerasprite < 0 && pPlayer->drug_timer < totalclock && !(pPlayer->gm & MODE_MENU) && !ud.pause_on)
             {
                 int aspect;
                 if (pPlayer->drug_stat[0] == 0)
@@ -1543,10 +1599,10 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
             )
             {
 #ifdef USE_OPENGL
-                renderSetRollAngle(pPlayer->orotscrnang + mulscale16(((pPlayer->rotscrnang - pPlayer->orotscrnang + 1024)&2047)-1024, smoothRatio));
+                renderSetRollAngle(pPlayer->orotscrnang + mulscale16(((pPlayer->rotscrnang - pPlayer->orotscrnang + 1024)&2047)-1024, cameraRatio));
 #endif
                 // Snapshot playback advances the previous roll when a snapshot arrives.
-                if (!network || rnet::server())
+                if (ud.camerasprite < 0 && (!network || rnet::server()))
                     pPlayer->orotscrnang = pPlayer->rotscrnang;
             }
 #ifdef USE_OPENGL
@@ -1557,55 +1613,51 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
 #endif
         }
 
-        if (pPlayer->newowner < 0)
+        if (usePlayerBody)
+        {
+            auto const &body = sprite[pPlayer->i];
+            CAMERA(pos) = { body.x, body.y, body.z - PHEIGHT };
+            CAMERA(q16ang) = fix16_from_int(body.ang);
+            CAMERA(q16horiz) = pPlayer->q16horiz + pPlayer->q16horizoff;
+        }
+        else if (playerCamera)
         {
             if (playerNum == myconnectindex && (rnet::client() || (!rnet::active() && numplayers > 1)))
             {
-                vec3_t const camVect = { omypos.x + mulscale16(mypos.x - omypos.x, smoothRatio),
-                                         omypos.y + mulscale16(mypos.y - omypos.y, smoothRatio),
-                                         omypos.z + mulscale16(mypos.z - omypos.z, smoothRatio) };
+                int const ratio = rnet::client() && !ud.pause_on && pPlayer->on_crane < 0
+                    ? rnet::predictionInterpolationFraction() : smoothRatio;
+                vec3_t const camVect = { omypos.x + mulscale16(mypos.x - omypos.x, ratio),
+                                         omypos.y + mulscale16(mypos.y - omypos.y, ratio),
+                                         omypos.z + mulscale16(mypos.z - omypos.z, ratio) };
 
                 CAMERA(pos)      = camVect;
                 CAMERA(q16ang)   = omyang
-                                 + mulscale16(((myang + F16(1024) - omyang) & 0x7FFFFFF) - F16(1024), smoothRatio)
+                                 + mulscale16(((myang + F16(1024) - omyang) & 0x7FFFFFF) - F16(1024), ratio)
                                  + fix16_from_int(pPlayer->look_ang);
                 CAMERA(q16horiz) = omyhoriz + omyhorizoff
-                                 + mulscale16((myhoriz + myhorizoff - omyhoriz - omyhorizoff), smoothRatio);
+                                 + mulscale16((myhoriz + myhorizoff - omyhoriz - omyhorizoff), ratio);
                 CAMERA(sect)     = mycursectnum;
             }
             else
             {
-                vec3_t const camVect = { pPlayer->opos.x + mulscale16(pPlayer->pos.x - pPlayer->opos.x, smoothRatio),
-                                         pPlayer->opos.y + mulscale16(pPlayer->pos.y - pPlayer->opos.y, smoothRatio),
-                                         pPlayer->opos.z + mulscale16(pPlayer->pos.z - pPlayer->opos.z, smoothRatio) };
+                vec3_t const camVect = { pPlayer->opos.x + mulscale16(pPlayer->pos.x - pPlayer->opos.x, cameraRatio),
+                                         pPlayer->opos.y + mulscale16(pPlayer->pos.y - pPlayer->opos.y, cameraRatio),
+                                         pPlayer->opos.z + mulscale16(pPlayer->pos.z - pPlayer->opos.z, cameraRatio) };
 
                 CAMERA(pos)      = camVect;
-                CAMERA(q16ang)   = pPlayer->oq16ang
-                                 + mulscale16(((pPlayer->q16ang + F16(1024) - pPlayer->oq16ang) & 0x7FFFFFF) - F16(1024), smoothRatio)
-                                 + fix16_from_int(pPlayer->look_ang);
+                CAMERA(q16ang)   = G_InterpolatedPlayerAngle(*pPlayer, cameraRatio) + fix16_from_int(pPlayer->look_ang);
                 CAMERA(q16horiz) = pPlayer->oq16horiz + pPlayer->oq16horizoff
-                                 + mulscale16((pPlayer->q16horiz + pPlayer->q16horizoff - pPlayer->oq16horiz - pPlayer->oq16horizoff), smoothRatio);
+                                 + mulscale16((pPlayer->q16horiz + pPlayer->q16horizoff - pPlayer->oq16horiz - pPlayer->oq16horizoff), cameraRatio);
             }
 
             if (ud.viewbob)
             {
-                int zAdd = (pPlayer->opyoff + mulscale16(pPlayer->pyoff-pPlayer->opyoff, smoothRatio));
+                int zAdd = (pPlayer->opyoff + mulscale16(pPlayer->pyoff-pPlayer->opyoff, cameraRatio));
 
-                if (pPlayer->over_shoulder_on)
+                if (thirdPerson)
                     zAdd >>= 3;
 
                 CAMERA(pos.z) += zAdd;
-            }
-
-            if (pPlayer->over_shoulder_on)
-            {
-                CAMERA(pos.z) -= 3072;
-
-                if (G_DoThirdPerson(pPlayer, &CAMERA(pos), &CAMERA(sect), fix16_to_int(CAMERA(q16ang)), fix16_to_int(CAMERA(q16horiz))) < 0)
-                {
-                    CAMERA(pos.z) += 3072;
-                    G_DoThirdPerson(pPlayer, &CAMERA(pos), &CAMERA(sect), fix16_to_int(CAMERA(q16ang)), fix16_to_int(CAMERA(q16horiz)));
-                }
             }
         }
         else
@@ -1629,6 +1681,26 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
             }
         }
 
+        if (playerCamera && thirdPerson)
+        {
+            // The replay clock can stop or jump without affecting the chase camera.
+            int32_t const now = demoChase ? int32_t(timer120()) : int32_t(totalclock);
+            if (demoChase && (!demoChaseCamera.active || demoChaseCamera.map != rnet::mapSerial()))
+                demoChaseCamera = { true, rnet::mapSerial(), 65536, now };
+
+            int32_t &distance = demoChase ? demoChaseCamera.distance : CAMERADIST;
+            int32_t &clock = demoChase ? demoChaseCamera.clock : CAMERACLOCK;
+            int16_t const angle = fix16_to_int(CAMERA(q16ang));
+            int16_t const horizon = fix16_to_int(CAMERA(q16horiz));
+
+            CAMERA(pos.z) -= 3072;
+            if (G_DoThirdPerson(pPlayer, &CAMERA(pos), &CAMERA(sect), angle, horizon, distance, clock, now) < 0)
+            {
+                CAMERA(pos.z) += 3072;
+                G_DoThirdPerson(pPlayer, &CAMERA(pos), &CAMERA(sect), angle, horizon, distance, clock, now);
+            }
+        }
+
         ceilZ  = actor[pPlayer->i].ceilingz;
         floorZ = actor[pPlayer->i].floorz;
 
@@ -1641,10 +1713,10 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
         if (sprite[pPlayer->i].pal == 1)
             CAMERA(pos.z) -= (18<<8);
 
-        if (REALITY && pPlayer->newowner < 0)
+        if (REALITY && playerCamera)
             CAMERA(q16horiz) += fix16_from_int(pPlayer->dn64_370);
 
-        if (pPlayer->newowner < 0 && pPlayer->spritebridge == 0)
+        if (playerCamera && !usePlayerBody && pPlayer->spritebridge == 0)
         {
             // NOTE: when shrunk, p->pos.z can be below the floor.  This puts the
             // camera into the sector again then.
@@ -1898,7 +1970,10 @@ void G_DrawRooms(int32_t playerNum, int32_t smoothRatio)
 #ifdef USE_OPENGL
     polymost_cancelAmbientOcclusion();
 #endif
+    world.restore();
     G_RestoreInterpolations();
+    g_renderDemoFirstPerson = previousDemoFirstPerson;
+    g_renderDemoThirdPerson = previousDemoThirdPerson;
 
     if (!fogVisibility && (!network || g_networkExplosionFlash.visibility != kNoExplosionFlash))
     {
@@ -5300,6 +5375,11 @@ void G_DoSpriteAnimations(int32_t ourx, int32_t oury, int32_t ourz, int32_t oura
 #ifdef LEGACY_ROR
     ror_sprite = -1;
 #endif
+    bool const snapshotClient = rnet::client();
+    bool const snapshotPlayback = rnet::playback();
+    int const snapshotRatio = (snapshotClient || snapshotPlayback) && !ud.pause_on
+        ? rnet::snapshotInterpolationFraction() : smoothratio;
+
     for (j=spritesortcnt-1; j>=0; j--)
     {
         auto const t = &tsprite[j];
@@ -5487,15 +5567,23 @@ default_case1:
         int const bodyPlayer = (pSprite->statnum != STAT_ACTOR && pSprite->picnum == APLAYER && pSprite->owner >= 0)
             ? P_GetP(pSprite) : -1;
         const DukePlayer_t *const ps = bodyPlayer >= 0 ? g_player[bodyPlayer].ps : nullptr;
+        bool const viewedBody = ps && ps->i == i && bodyPlayer == screenpeek;
+        bool const firstPersonBody = g_renderDemoFirstPerson && viewedBody;
+        bool const thirdPersonBody = g_renderDemoThirdPerson && viewedBody;
         bool const downedBody = ps && ps->i == i && rnet::rules::downed(bodyPlayer);
+        bool const snapshotBody = ps && ps->i == i && !downedBody && ps->newowner == -1
+            && (snapshotPlayback || (snapshotClient && bodyPlayer != myconnectindex));
 
         // Downed players skip normal movement updates. Interpolating from the
         // last standing position would replay that movement every frame cycle.
         if (!downedBody && ps && ps->newowner == -1)
         {
-            t->x -= mulscale16(65536-smoothratio,ps->pos.x-ps->opos.x);
-            t->y -= mulscale16(65536-smoothratio,ps->pos.y-ps->opos.y);
-            t->z = ps->opos.z + mulscale16(smoothratio,ps->pos.z-ps->opos.z) + (40<<8);
+            int const ratio = snapshotBody ? snapshotRatio : smoothratio;
+            t->x -= mulscale16(65536-ratio,ps->pos.x-ps->opos.x);
+            t->y -= mulscale16(65536-ratio,ps->pos.y-ps->opos.y);
+            t->z = ps->opos.z + mulscale16(ratio,ps->pos.z-ps->opos.z) + (40<<8);
+            if (snapshotBody)
+                t->ang = (t->ang + fix16_to_int(G_InterpolatedPlayerAngle(*ps, ratio)) - fix16_to_int(ps->q16ang)) & 2047;
 
             if (RR)
             {
@@ -5602,7 +5690,8 @@ default_case1:
                 int const playerNum = P_Get(pSprite->owner);
                 if ((unsigned)playerNum >= MAXPLAYERS) { t->xrepeat = t->yrepeat = 0; continue; }
 
-                if (display_mirror == 0 && playerNum == screenpeek && g_player[playerNum].ps->over_shoulder_on == 0)
+                if (display_mirror == 0 && playerNum == screenpeek
+                    && (g_renderDemoFirstPerson || (!g_renderDemoThirdPerson && g_player[playerNum].ps->over_shoulder_on == 0)))
                     t->xrepeat = 0;
                 else
                 {
@@ -5794,11 +5883,12 @@ default_case1:
 
             if (!REALITY && t->pal == 1) t->z -= (18<<8);
 
-            if (!downedBody && g_player[playerNum].ps->over_shoulder_on > 0 && g_player[playerNum].ps->newowner < 0)
+            if (!downedBody && !firstPersonBody && (thirdPersonBody || g_player[playerNum].ps->over_shoulder_on > 0)
+                && g_player[playerNum].ps->newowner < 0)
             {
-                t->ang = fix16_to_int(
-                g_player[playerNum].ps->q16ang
-                + mulscale16((((g_player[playerNum].ps->q16ang + 1024 - g_player[playerNum].ps->oq16ang) & 2047) - 1024), smoothratio));
+                if (!snapshotBody)
+                    t->ang = fix16_to_int(g_player[playerNum].ps->q16ang
+                        + mulscale16((((g_player[playerNum].ps->q16ang + 1024 - g_player[playerNum].ps->oq16ang) & 2047) - 1024), smoothratio));
 #ifdef USE_OPENGL
                 if (bpp > 8 && usemodels && md_tilehasmodel(t->picnum, t->pal) >= 0)
                 {
@@ -5825,12 +5915,15 @@ default_case1:
                 else
 #endif
                     t->cstat |= 2;
-                if (screenpeek == myconnectindex && (rnet::client() || (!rnet::active() && numplayers >= 2)))
+                if (screenpeek == myconnectindex && ((snapshotClient && playerNum == myconnectindex)
+                    || (!rnet::active() && numplayers >= 2)))
                 {
-                    t->x = omypos.x+mulscale16(mypos.x-omypos.x,smoothratio);
-                    t->y = omypos.y+mulscale16(mypos.y-omypos.y,smoothratio);
-                    t->z = omypos.z+mulscale16(mypos.z-omypos.z,smoothratio)+(40<<8);
-                    t->ang = fix16_to_int(omyang+mulscale16((fix16_to_int(myang+F16(1024)-omyang)&2047)-1024,smoothratio));
+                    int const ratio = snapshotClient && !ud.pause_on && g_player[playerNum].ps->on_crane < 0
+                        ? rnet::predictionInterpolationFraction() : smoothratio;
+                    t->x = omypos.x+mulscale16(mypos.x-omypos.x,ratio);
+                    t->y = omypos.y+mulscale16(mypos.y-omypos.y,ratio);
+                    t->z = omypos.z+mulscale16(mypos.z-omypos.z,ratio)+(40<<8);
+                    t->ang = fix16_to_int(omyang+mulscale16(((myang+F16(1024)-omyang)&0x7ffffff)-F16(1024),ratio));
                     t->sectnum = mycursectnum;
                 }
 
@@ -5935,11 +6028,11 @@ default_case1:
                 curframe = 0;
             }
 
-            if (ud.camerasprite == -1 && g_player[playerNum].ps->newowner == -1)
+            if (firstPersonBody || (!thirdPersonBody && ud.camerasprite == -1 && g_player[playerNum].ps->newowner == -1))
             {
-                if (pSprite->owner >= 0 && display_mirror == 0 && g_player[playerNum].ps->over_shoulder_on == 0)
+                if (pSprite->owner >= 0 && display_mirror == 0 && (firstPersonBody || g_player[playerNum].ps->over_shoulder_on == 0))
                 {
-                    if ((!g_netServer && ud.multimode < 2) || ((g_netServer || ud.multimode > 1) && playerNum == screenpeek))
+                    if (firstPersonBody || (!g_netServer && ud.multimode < 2) || ((g_netServer || ud.multimode > 1) && playerNum == screenpeek))
                     {
                         if (videoGetRenderMode() == REND_POLYMER)
                             t->clipdist |= TSPR_FLAGS_INVISIBLE_WITH_SHADOW;
@@ -6237,8 +6330,11 @@ default_case2:
             else
 #endif
             {
-                int const viewAng = ((l > 4 && l != 8) || action_flags & AF_VIEWPOINT) ? getangle(pSprite->x-ourx, pSprite->y-oury) : oura;
-                int const angDiff = invertp ? viewAng - pSprite->ang : pSprite->ang - viewAng;
+                int const viewX = snapshotBody ? t->x : pSprite->x;
+                int const viewY = snapshotBody ? t->y : pSprite->y;
+                int const spriteAng = snapshotBody ? t->ang : pSprite->ang;
+                int const viewAng = ((l > 4 && l != 8) || action_flags & AF_VIEWPOINT) ? getangle(viewX-ourx, viewY-oury) : oura;
+                int const angDiff = invertp ? viewAng - spriteAng : spriteAng - viewAng;
 
                 switch (l)
                 {
@@ -6608,7 +6704,7 @@ rrcoolexplosion1:
             if (pSprite->owner >= 0 && sprite[pSprite->owner].statnum < MAXSTATUS)
             {
                 if (sprite[pSprite->owner].picnum == APLAYER)
-                    if (ud.camerasprite == -1)
+                    if (g_renderDemoFirstPerson || g_renderDemoThirdPerson || ud.camerasprite == -1)
                         if (screenpeek == P_Get(pSprite->owner) && display_mirror == 0)
                         {
                             t->owner = -1;
@@ -8392,7 +8488,7 @@ static void P_SetupMiscInputSettings(void)
     DukePlayer_t *ps = g_player[myconnectindex].ps;
 
     ps->aim_mode = ud.mouseaiming;
-    ps->auto_aim = ud.config.AutoAim;
+    if (!rnet::active()) ps->auto_aim = ud.config.AutoAim;
     ps->weaponswitch = ud.weaponswitch;
 }
 
@@ -8567,6 +8663,7 @@ int app_main(int argc, char const * const * argv)
 
     G_ExtPreInit(argc, argv);
 
+    bool const debugLog = Bgetenv("REDNUKEM_LOG_DEBUG") != nullptr;
 #ifdef __APPLE__
     if (!g_useCwd)
     {
@@ -8576,12 +8673,12 @@ int app_main(int argc, char const * const * argv)
             Bsnprintf(cwd, sizeof(cwd), "%s/Library/Logs/" APPBASENAME ".log", homedir);
         else
             Bstrcpy(cwd, APPBASENAME ".log");
-        OSD_SetLogFile(cwd);
+        OSD_SetLogFile(cwd, debugLog);
         Xfree(homedir);
     }
     else
 #endif
-    OSD_SetLogFile(APPBASENAME ".log");
+    OSD_SetLogFile(APPBASENAME ".log", debugLog);
 
     OSD_SetFunctions(GAME_drawosdchar,
                      GAME_drawosdstr,
@@ -9029,10 +9126,12 @@ MAIN_LOOP_RESTART:
     for (int & q : user_quote_time)
         q = 0;
 
-    Menu_Change(MENU_MAIN);
+    if (g_currentMenu != MENU_DEMOPLAYER && g_currentMenu != MENU_PLAYDEMO)
+        Menu_Change(MENU_MAIN);
     // External Discord launches skip the attract/demo loop that normally
     // initializes menu mode. Stay in the menu until its IPC invite is applied.
-    if (rnet::presence::externalLaunch() && !rnet::active())
+    bool const skipAttract = rnet::presence::externalLaunch() && !(g_player[myconnectindex].ps->gm & MODE_DEMO);
+    if (skipAttract && !rnet::active())
     {
         g_player[myconnectindex].ps->gm = MODE_MENU;
         Menu_Open(myconnectindex);
@@ -9050,7 +9149,7 @@ MAIN_LOOP_RESTART:
         // may change ud.warp_on in an error condition
     }
 
-    if (!rnet::active() && !rnet::presence::externalLaunch() && ud.warp_on == 0)
+    if (!rnet::active() && !skipAttract && ud.warp_on == 0)
     {
         if ((g_netServer || ud.multimode > 1) && boardfilename[0] != 0)
         {
@@ -9071,7 +9170,7 @@ MAIN_LOOP_RESTART:
 
             Net_WaitForEverybody();
         }
-        else// if (g_networkMode != NET_DEDICATED_SERVER)
+        else if (g_currentMenu != MENU_DEMOPLAYER && g_currentMenu != MENU_PLAYDEMO)
             G_DisplayLogo();
 
         //if (g_networkMode != NET_DEDICATED_SERVER)
@@ -9250,6 +9349,8 @@ MAIN_LOOP_RESTART:
             else
             {
                 int const smoothRatio = calc_smoothratio(totalclock, ototalclock);
+                if (g_currentMenu == MENU_DEMOPLAYER || g_currentMenu == MENU_PLAYDEMO)
+                    videoClearScreen(0);
                 G_DrawRooms(screenpeek, smoothRatio);
                 if (videoGetRenderMode() >= REND_POLYMOST)
                     G_DrawBackground();
@@ -9342,6 +9443,68 @@ void G_TickQuotes(void)
     }
 }
 
+static constexpr int kPlayerNameRange = 9216;
+
+static int G_AimedPlayerSprite(int viewer, bool predicted)
+{
+    auto const* const view = g_player[viewer].ps;
+    auto const& pos = predicted ? mypos : view->pos;
+    int const sectNum = predicted ? mycursectnum : view->cursectnum;
+    if ((unsigned)sectNum >= (unsigned)numsectors || (unsigned)view->i >= MAXSPRITES)
+        return -1;
+
+    int const angle = fix16_to_int(predicted ? myang : view->q16ang);
+    fix16_t const horiz = predicted ? myhoriz + myhorizoff : view->q16horiz + view->q16horizoff;
+
+    // The local body in a snapshot can be ahead of the predicted camera.
+    auto& viewSprite = sprite[view->i];
+    auto const cstat = viewSprite.cstat;
+    if (predicted)
+        viewSprite.cstat = 0;
+
+    for (bssize_t TRAVERSE_CONNECT(i))
+        if (g_player[i].ps->holoduke_on != -1)
+            sprite[g_player[i].ps->holoduke_on].cstat ^= 256;
+
+    hitdata_t hit;
+    hitscan(&pos, sectNum, sintable[(angle + 512) & 2047], sintable[angle & 2047],
+            fix16_to_int(F16(100) - horiz) * 2048, &hit, 0xffff0030);
+
+    for (bssize_t TRAVERSE_CONNECT(i))
+        if (g_player[i].ps->holoduke_on != -1)
+            sprite[g_player[i].ps->holoduke_on].cstat ^= 256;
+
+    if (predicted)
+        viewSprite.cstat = cstat;
+
+    if (hit.sprite < 0 || sprite[hit.sprite].picnum != APLAYER)
+        return -1;
+
+    return hit.sprite;
+}
+
+char const* G_NetworkAimedPlayerName(int viewer)
+{
+    if (!ud.idplayers || numplayers < 2 || !rnet::inGame() || (g_player[myconnectindex].ps->gm & MODE_MENU))
+        return nullptr;
+
+    auto const* const view = g_player[viewer].ps;
+    bool const predicted = rnet::client() && viewer == myconnectindex && view->newowner < 0;
+    int const hitSprite = G_AimedPlayerSprite(viewer, predicted);
+    if (hitSprite < 0)
+        return nullptr;
+
+    int const target = P_Get(hitSprite);
+    if (target == viewer || !rnet::playing(target))
+        return nullptr;
+
+    auto const* const player = g_player[target].ps;
+    if (player->i != hitSprite || player->dead_flag || ldist(predicted ? &mypos : &view->pos, &sprite[hitSprite]) >= kPlayerNameRange)
+        return nullptr;
+
+    return g_player[target].user_name;
+}
+
 int G_DoMoveThings(void)
 {
     if (DEER)
@@ -9352,40 +9515,26 @@ int G_DoMoveThings(void)
     // Quote expiry also runs for authoritative clients, which do not simulate.
     G_TickQuotes();
 
-    // Name display when aiming at opponents
-    if (ud.idplayers && (g_netServer || ud.multimode > 1)
+    // Legacy multiplayer and demos keep their timed player name quotes.
+    if (!rnet::active() && ud.idplayers && (g_netServer || ud.multimode > 1)
 #ifdef SPLITSCREEN_MOD_HACKS
         && !g_fakeMultiMode
 #endif
+        && !(g_player[myconnectindex].ps->gm & MODE_MENU)
         )
     {
-        hitdata_t hitData;
-        DukePlayer_t *const pPlayer = g_player[screenpeek].ps;
-
-        for (bssize_t TRAVERSE_CONNECT(i))
-            if (g_player[i].ps->holoduke_on != -1)
-                sprite[g_player[i].ps->holoduke_on].cstat ^= 256;
-
-        hitscan((vec3_t *)pPlayer, pPlayer->cursectnum, sintable[(fix16_to_int(pPlayer->q16ang) + 512) & 2047],
-                sintable[fix16_to_int(pPlayer->q16ang) & 2047], fix16_to_int(F16(100) - pPlayer->q16horiz - pPlayer->q16horizoff) << 11, &hitData,
-                0xffff0030);
-
-        for (bssize_t TRAVERSE_CONNECT(i))
-            if (g_player[i].ps->holoduke_on != -1)
-                sprite[g_player[i].ps->holoduke_on].cstat ^= 256;
-
-        if ((hitData.sprite >= 0) && !(g_player[myconnectindex].ps->gm & MODE_MENU) &&
-                sprite[hitData.sprite].picnum == APLAYER)
+        int const hitSprite = G_AimedPlayerSprite(screenpeek, false);
+        if (hitSprite >= 0)
         {
-            int const playerNum = P_Get(hitData.sprite);
-
+            int const playerNum = P_Get(hitSprite);
             if (playerNum != screenpeek && g_player[playerNum].ps->dead_flag == 0)
             {
+                auto* const pPlayer = g_player[screenpeek].ps;
                 if (pPlayer->fta == 0 || pPlayer->ftq == QUOTE_RESERVED3)
                 {
-                    if (ldist(&sprite[pPlayer->i], &sprite[hitData.sprite]) < 9216)
+                    if (ldist(&sprite[pPlayer->i], &sprite[hitSprite]) < kPlayerNameRange)
                     {
-                        Bsprintf(apStrings[QUOTE_RESERVED3], "%s", &g_player[playerNum].user_name[0]);
+                        Bsprintf(apStrings[QUOTE_RESERVED3], "%s", g_player[playerNum].user_name);
                         pPlayer->fta = 12, pPlayer->ftq = QUOTE_RESERVED3;
                     }
                 }

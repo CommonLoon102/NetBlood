@@ -1,8 +1,8 @@
 // Rednukem packet demos. Copyright (C) 2026 NBlood contributors.
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rnet_demo.h"
+#include "packetdemo_stream.h"
 
-#include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -12,15 +12,18 @@ namespace
 {
 constexpr uint8_t kMagic[8] = {'R', 'N', 'P', 'K', 'D', 'E', 'M', 0x1a};
 constexpr uint32_t kPacket = 0x31544b50; // PKT1, little endian
+constexpr uint32_t kCheckpoint = 0x3159454b; // KEY1, seek-only packet
 constexpr uint32_t kRebase = 0x31545352; // RST1, map-generation tick restart
 constexpr uint32_t kEnd = 0x31444e45;    // END1, little endian
 constexpr size_t kRecordHeaderBytes = 24;
 constexpr size_t kMetadataFixedBytes = 28;
 constexpr size_t kMaxMapNameBytes = 1024;
+using packetdemo::checksum;
 
 struct DemoState
 {
     FILE *file = nullptr;
+    packetdemo::Stream stream;
     uint32_t tickRate = 30;
     uint32_t lastTick = 0;
     uint64_t elapsedTicks = 0;
@@ -28,6 +31,9 @@ struct DemoState
     std::vector<uint8_t> pending;
     uint32_t pendingTick = 0;
     uint64_t pendingElapsedTicks = 0;
+    uint64_t duration = 0;
+    uint64_t seekCheckpoint = 0;
+    bool haveDuration = false;
 };
 
 DemoState gRecorder, gPlayback;
@@ -52,26 +58,6 @@ uint32_t Get32(const uint8_t *p)
 uint64_t Get64(const uint8_t *p)
 {
     return uint64_t(Get32(p)) | (uint64_t(Get32(p + 4)) << 32);
-}
-
-// CRC32, including the record's time and length. File lengths
-// are independently bounded before allocation; a CRC is not authentication.
-uint32_t Checksum(const uint8_t *data, size_t size, uint32_t crc = 0xffffffffu)
-{
-    static const auto table = [] {
-        std::array<uint32_t, 256> result{};
-        for (uint32_t index = 0; index < result.size(); ++index)
-        {
-            uint32_t value = index;
-            for (int bit = 0; bit < 8; ++bit)
-                value = (value >> 1) ^ (0xedb88320u & (0u - (value & 1u)));
-            result[index] = value;
-        }
-        return result;
-    }();
-    for (size_t i = 0; i < size; ++i)
-        crc = table[(crc ^ data[i]) & 255] ^ (crc >> 8);
-    return crc;
 }
 
 void Close(DemoState &state)
@@ -100,54 +86,95 @@ bool WriteRecord(uint32_t marker, uint32_t tick, const std::vector<uint8_t> &pac
     Put32(header, uint32_t(packet.size()));
     Put64(header, gRecorder.elapsedTicks);
     Put32(header, tick);
-    uint32_t const crc = ~Checksum(packet.data(), packet.size(), Checksum(header.data(), header.size()));
+    uint32_t const crc = ~checksum(packet.data(), packet.size(), checksum(header.data(), header.size()));
     Put32(header, crc);
-    return Write(gRecorder, header.data(), header.size())
-        && (packet.empty() || Write(gRecorder, packet.data(), packet.size()));
+    FILE *const file = gRecorder.file;
+    auto &stream = gRecorder.stream;
+    if (marker == kEnd)
+    {
+        if (stream.flush(file)) return Write(gRecorder, header.data(), header.size());
+    }
+    else if (stream.write(file, header.data(), header.size()) && stream.write(file, packet.data(), packet.size()))
+        return true;
+    return Fail(gRecorder, "Could not write packet demo (disk full or I/O failure)");
 }
 
 bool ReadPending()
 {
-    uint8_t header[kRecordHeaderBytes];
-    if (std::fread(header, 1, sizeof(header), gPlayback.file) != sizeof(header))
-        return Fail(gPlayback, "Truncated packet demo record or missing end marker");
-    uint32_t const marker = Get32(header);
-    uint32_t const size = Get32(header + 4);
-    uint64_t const elapsed = Get64(header + 8);
-    uint32_t const tick = Get32(header + 16);
-    if ((marker != kPacket && marker != kRebase && marker != kEnd)
-        || (marker != kEnd && (!size || size > kNetDemoMaxPacketBytes))
-        || (marker == kEnd && size != 0))
-        return Fail(gPlayback, "Invalid packet demo record type or length");
-    if (gPlayback.first ? elapsed != 0 : elapsed < gPlayback.elapsedTicks)
-        return Fail(gPlayback, "Invalid packet demo timeline");
-    if (!gPlayback.first)
+    auto &state = gPlayback;
+    for (;;)
     {
-        uint32_t const delta = marker == kRebase ? 0 : tick - gPlayback.lastTick;
-        if (delta > 0x7fffffffu || elapsed - gPlayback.elapsedTicks != delta)
-            return Fail(gPlayback, "Packet demo tick and timeline disagree");
+        uint8_t header[kRecordHeaderBytes];
+        if (auto const *error = state.stream.read(state.file, header, sizeof(header), true))
+            return Fail(state, error);
+        uint32_t const marker = Get32(header);
+        uint32_t const size = Get32(header + 4);
+        uint64_t const elapsed = Get64(header + 8);
+        uint32_t const tick = Get32(header + 16);
+        bool const key = marker == kCheckpoint;
+        bool const end = marker == kEnd;
+        if ((!end && !key && marker != kPacket && marker != kRebase)
+            || (end ? size != 0 : (!size || size > kNetDemoMaxPacketBytes)) || end != state.stream.atFooter())
+            return Fail(state, "Invalid packet demo record type or length");
+        if ((key && (!elapsed || elapsed != state.stream.checkpointTick()))
+            || (state.first && state.seekCheckpoint && !key))
+            return Fail(state, "Invalid packet demo checkpoint record");
+        if (state.first ? elapsed != state.seekCheckpoint : elapsed < state.elapsedTicks)
+            return Fail(state, "Invalid packet demo timeline");
+        if (state.haveDuration && (elapsed > state.duration || (end && elapsed != state.duration)))
+            return Fail(state, "Packet demo duration disagrees with timeline");
+        if (!state.first)
+        {
+            uint32_t const delta = marker == kRebase ? 0 : tick - state.lastTick;
+            if (delta > 0x7fffffffu || elapsed - state.elapsedTicks != delta)
+                return Fail(state, "Packet demo tick and timeline disagree");
+        }
+        std::vector<uint8_t> bytes(size);
+        if (auto const *error = state.stream.read(state.file, bytes.data(), bytes.size()))
+            return Fail(state, error);
+        if (~checksum(bytes.data(), bytes.size(), checksum(header, 20)) != Get32(header + 20))
+            return Fail(state, "Packet demo record checksum mismatch");
+        if (end)
+        {
+            if (state.first) return Fail(state, "Packet demo contains no server messages");
+            if (std::fgetc(state.file) != EOF || std::ferror(state.file))
+                return Fail(state, "Unexpected data after packet demo end marker");
+            Close(state);
+            return false;
+        }
+        state.elapsedTicks = elapsed;
+        state.lastTick = tick;
+        state.first = false;
+        if (key && elapsed != state.seekCheckpoint)
+            continue;
+        state.pending.swap(bytes);
+        state.pendingTick = tick;
+        state.pendingElapsedTicks = elapsed;
+        return true;
     }
-    std::vector<uint8_t> bytes(size);
-    if (size && std::fread(bytes.data(), 1, size, gPlayback.file) != size)
-        return Fail(gPlayback, "Truncated packet demo payload");
-    uint32_t const crc = ~Checksum(bytes.data(), bytes.size(), Checksum(header, 20));
-    if (crc != Get32(header + 20))
-        return Fail(gPlayback, "Packet demo record checksum mismatch");
-    if (marker == kEnd)
-    {
-        if (gPlayback.first) return Fail(gPlayback, "Packet demo contains no server messages");
-        if (std::fgetc(gPlayback.file) != EOF || std::ferror(gPlayback.file))
-            return Fail(gPlayback, "Unexpected data after packet demo end marker");
-        Close(gPlayback);
-        return false;
-    }
-    gPlayback.pending.swap(bytes);
-    gPlayback.pendingTick = tick;
-    gPlayback.pendingElapsedTicks = elapsed;
-    gPlayback.elapsedTicks = elapsed;
-    gPlayback.lastTick = tick;
-    gPlayback.first = false;
+}
+
+bool ReadDuration()
+{
+    fpos_t firstRecord;
+    FILE *const file = gPlayback.file;
+    uint8_t end[kRecordHeaderBytes];
+    if (std::fgetpos(file, &firstRecord) || std::fseek(file, -long(sizeof(end)), SEEK_END)
+        || std::fread(end, 1, sizeof(end), file) != sizeof(end) || std::fsetpos(file, &firstRecord)
+        || Get32(end) != kEnd || Get32(end + 4) != 0 || ~checksum(end, 20) != Get32(end + 20))
+        return Fail(gPlayback, "Packet demo is missing a valid end record");
+
+    gPlayback.duration = Get64(end + 8);
+    gPlayback.haveDuration = true;
+    if (auto const *error = gPlayback.stream.readCheckpoints(file, gPlayback.duration))
+        return Fail(gPlayback, error);
     return true;
+}
+
+void TakePending(std::vector<uint8_t> &packet)
+{
+    packet = std::move(gPlayback.pending);
+    gPlayback.pending.clear();
 }
 } // namespace
 
@@ -181,12 +208,12 @@ bool netDemoStartRecording(const char *path, const NetDemoInfo &info, std::strin
     Put32(metadata, info.contentCrc);
     Put32(metadata, uint32_t(info.localSlot));
     Put32(metadata, uint32_t(info.mapName.size()));
-    Put32(metadata, 0); // reserved, must remain zero for version 1
+    Put32(metadata, 0); // reserved
     metadata.insert(metadata.end(), info.mapName.begin(), info.mapName.end());
     std::vector<uint8_t> header(kMagic, kMagic + sizeof(kMagic));
     Put32(header, kNetDemoFormatVersion);
     Put32(header, uint32_t(metadata.size()));
-    Put32(header, ~Checksum(metadata.data(), metadata.size()));
+    Put32(header, ~checksum(metadata.data(), metadata.size()));
     if (!Write(gRecorder, header.data(), header.size()) || !Write(gRecorder, metadata.data(), metadata.size()))
     {
         error = gError;
@@ -195,7 +222,25 @@ bool netDemoStartRecording(const char *path, const NetDemoInfo &info, std::strin
     return true;
 }
 
-bool netDemoRecordPacket(uint32_t serverTick, const std::vector<uint8_t> &packet, bool resetClock)
+bool netDemoCheckpointDue(uint32_t serverTick)
+{
+    auto const &state = gRecorder;
+    uint32_t const delta = serverTick - state.lastTick;
+    return state.file && !state.first && delta <= 0x7fffffffu
+        && state.elapsedTicks <= std::numeric_limits<uint64_t>::max() - delta
+        && state.elapsedTicks + delta - state.stream.checkpointTick() >= uint64_t(state.tickRate) * 5;
+}
+
+bool netDemoBeginCheckpoint(uint32_t serverTick)
+{
+    if (!netDemoCheckpointDue(serverTick)) return false;
+    auto &state = gRecorder;
+    uint64_t const elapsed = state.elapsedTicks + uint32_t(serverTick - state.lastTick);
+    return state.stream.beginCheckpoint(state.file, elapsed)
+        || Fail(state, "Could not write packet demo checkpoint (disk full or I/O failure)");
+}
+
+bool netDemoRecordPacket(uint32_t serverTick, const std::vector<uint8_t> &packet, bool resetClock, bool checkpointOnly)
 {
     if (!gRecorder.file) return false;
     if (packet.empty() || packet.size() > kNetDemoMaxPacketBytes)
@@ -209,7 +254,9 @@ bool netDemoRecordPacket(uint32_t serverTick, const std::vector<uint8_t> &packet
     }
     gRecorder.first = false;
     gRecorder.lastTick = serverTick;
-    return WriteRecord(resetClock ? kRebase : kPacket, serverTick, packet);
+    if (checkpointOnly && (resetClock || !gRecorder.elapsedTicks || gRecorder.elapsedTicks != gRecorder.stream.checkpointTick()))
+        return Fail(gRecorder, "Packet demo checkpoint packet is outside a checkpoint");
+    return WriteRecord(checkpointOnly ? kCheckpoint : (resetClock ? kRebase : kPacket), serverTick, packet);
 }
 
 void netDemoStopRecording()
@@ -223,7 +270,7 @@ void netDemoStopRecording()
 
 bool netDemoIsRecording() { return gRecorder.file != nullptr; }
 
-bool netDemoStartPlayback(const char *path, NetDemoInfo &info, std::string &error)
+bool netDemoStartPlayback(const char *path, NetDemoInfo &info, std::string &error, uint64_t *durationTicks)
 {
     error.clear();
     if (gRecorder.file || gPlayback.file)
@@ -242,7 +289,7 @@ bool netDemoStartPlayback(const char *path, NetDemoInfo &info, std::string &erro
         || std::memcmp(header, kMagic, sizeof(kMagic)))
         Fail(gPlayback, "Not a packet demo or truncated header (use legacy playback for DEM/EDM files)");
     else if (Get32(header + 8) != kNetDemoFormatVersion)
-        Fail(gPlayback, "Unsupported packet demo format version");
+        Fail(gPlayback, "Unsupported packet demo format version. Record a new .rnpd with this build.");
     else
     {
         uint32_t const size = Get32(header + 12);
@@ -253,7 +300,7 @@ bool netDemoStartPlayback(const char *path, NetDemoInfo &info, std::string &erro
             std::vector<uint8_t> metadata(size);
             if (std::fread(metadata.data(), 1, size, gPlayback.file) != size)
                 Fail(gPlayback, "Truncated packet demo metadata");
-            else if (~Checksum(metadata.data(), size) != Get32(header + 16))
+            else if (~checksum(metadata.data(), size) != Get32(header + 16))
                 Fail(gPlayback, "Packet demo metadata checksum mismatch");
             else
             {
@@ -273,9 +320,10 @@ bool netDemoStartPlayback(const char *path, NetDemoInfo &info, std::string &erro
                 else
                 {
                     gPlayback.tickRate = parsed.tickRate;
-                    if (ReadPending())
+                    if ((!durationTicks || ReadDuration()) && ReadPending())
                     {
                         info = parsed;
+                        if (durationTicks) *durationTicks = gPlayback.duration;
                         return true;
                     }
                 }
@@ -297,10 +345,37 @@ bool netDemoNextPacket(uint64_t elapsedMs, std::vector<uint8_t> &packet, uint32_
     uint64_t const dueMs = wholeSeconds > (std::numeric_limits<uint64_t>::max() - remainder) / 1000
         ? std::numeric_limits<uint64_t>::max() : wholeSeconds * 1000 + remainder;
     if (elapsedMs < dueMs) return false;
-    packet = std::move(gPlayback.pending);
-    gPlayback.pending.clear();
+    TakePending(packet);
     serverTick = gPlayback.pendingTick;
     return true;
+}
+
+bool netDemoNextPacketAtTick(uint64_t target, std::vector<uint8_t> &packet, uint64_t &elapsedTicks)
+{
+    if (!gPlayback.file || (gPlayback.pending.empty() && !ReadPending()) || target < gPlayback.pendingElapsedTicks)
+        return false;
+
+    elapsedTicks = gPlayback.pendingElapsedTicks;
+    TakePending(packet);
+    return true;
+}
+
+uint64_t netDemoCheckpointPosition(uint64_t target)
+{
+    return gPlayback.stream.checkpointPosition(target);
+}
+
+bool netDemoSeekToCheckpoint(uint64_t target)
+{
+    auto &state = gPlayback;
+    uint64_t const elapsed = netDemoCheckpointPosition(target);
+    if (!state.file || !elapsed) return false;
+    if (!state.stream.seekCheckpoint(state.file, target))
+        return Fail(state, "Could not seek to packet demo checkpoint");
+    state.seekCheckpoint = elapsed;
+    state.pending.clear();
+    state.first = true;
+    return ReadPending();
 }
 
 void netDemoStopPlayback() { Close(gPlayback); }

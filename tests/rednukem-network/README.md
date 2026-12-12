@@ -13,7 +13,7 @@ audio device. Two graphical clients join after simulation has started. Ordinary
 SDL key events move a player, and console commands change the map and record a
 packet demo. The runner then disconnects everyone, checks continued empty-server
 simulation, joins again, and replays the recording through the map transition.
-It verifies record CRCs, timeline consistency and independent snapshots, then
+It verifies record CRCs, timeline consistency and snapshot delta baselines, then
 compares the final replay tick, snapshot sequence and state hash to the recording.
 
 The server is password protected. A real ENet probe checks rejection of malformed
@@ -61,10 +61,16 @@ python3 tests/rednukem-network/scores.py --assets /path/to/duke3d
 python3 tests/rednukem-network/revive-score.py --assets /path/to/duke3d
 python3 tests/rednukem-network/listen.py --assets /path/to/duke3d
 python3 tests/rednukem-network/input-gap.py --assets /path/to/duke3d
+python3 tests/rednukem-network/movement.py --assets /path/to/duke3d
 python3 tests/rednukem-network/offline.py --assets /path/to/duke3d
+python3 tests/rednukem-network/demo-menu.py --assets /path/to/duke3d
 python3 tests/rednukem-network/legacy.py --assets /path/to/duke3d \
     --baseline-binary /path/to/pre-port/rednukem
 ```
+
+The demo menu suite uses SDL keyboard and mouse events to open files and
+exercise the toolbar. It uses Pillow to compare input-demo frames and
+checks packet-demo seeks against the final recorded world state.
 
 The presence suite uses local STUN and Discord test services to exercise the
 game's actual discovery socket and invitation callbacks, including cold launches,
@@ -83,7 +89,9 @@ These suites use real time and can take several minutes.
 
 The sound suite checks dedicated CON sound timing, physical voices through SDL's
 dummy audio driver, hot-join loop baselines, RTS sender exclusion, recordings
-started during a loop, and listen-host sound deduplication. The standalone
+started during a loop, and listen-host sound deduplication. Run `sound.py`
+with `--music-only` to check that level music stops when the server closes and
+resumes when the client rejoins. The standalone
 `tests/network/rednukem-sound-test.sh` checks bounded sound-resource parsing and
 supports `SANITIZE=1`.
 
@@ -105,6 +113,11 @@ The input-gap suite drops only client UDP datagrams containing gameplay input
 for over 1100 input sequences (about 37 seconds), leaving other traffic intact.
 It checks that the connection survives, the server resumes accepting commands,
 and authoritative movement recovers without reconnecting.
+
+The movement check sets `net_fakelag 77` and `net_fakejitter 11` on a graphical
+client, then verifies that its first forward movement commands follow local
+turn input before the server can acknowledge it. The check uses the software
+renderer and can also run with `SDL_VIDEODRIVER=offscreen` where SDL supports it.
 
 The offline command smoke checks ordinary `restartmap` and `changelevel` across
 both fixture maps, including builds with `NETCODE=0`.

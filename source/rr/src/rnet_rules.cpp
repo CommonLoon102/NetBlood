@@ -16,14 +16,18 @@
 
 namespace rnet { namespace rules {
 namespace {
-enum : uint8_t { State = RulesFirst, Cinematic, CinematicDone };
+enum : uint8_t { State = RulesFirst, Cinematic, CinematicDone, AutoAimOverride };
+constexpr size_t LegacyStateBytes = 26u + 3u * MAXPLAYERS;
 using namespace rulemodel;
 struct Settings
 {
     int mode = 0, friendlyFire = 0, fragLimit = 0, timeLimit = 0, difficulty = 2;
-    int autoAim = 1, weaponStay = 1, items = 0, monsters = 1, inventory = 0;
+    int autoAim = 0, allowAutoAimOverride = 0;
+    int weaponStay = 1, items = 0, monsters = 1, inventory = 0;
     int keys = 0, holster = 0, chase = 0, lifeLimit = 4;
 } settings;
+std::array<int, MAXPLAYERS> autoAimOverrides;
+int clientAutoAimOverride = -1;
 std::array<Life, MAXPLAYERS> life;
 std::array<Score, MAXPLAYERS> scores;
 struct CarriedInventory
@@ -41,7 +45,7 @@ std::array<std::string, MAXPLAYERS> identities;
 std::map<std::string, Life> departed;
 std::vector<std::string> maps;
 size_t mapIndex = 0;
-uint32_t startedAt = 0, finishAt = 0, lastStateTick = 0;
+uint32_t startedAt = 0, startedAtMap = 0, finishAt = 0, lastStateTick = 0;
 bool ending = false, restartAfter = false, watching = false, pendingCinema = false;
 bool cinemaRunning = false, levelExit = false;
 bool introPending = false;
@@ -54,6 +58,15 @@ bool monstersSet = false;
 std::array<int, 16> originalOptions;
 
 bool validPlayer(int n) { return unsigned(n) < MAXPLAYERS && g_player[n].ps; }
+int serverAutoAim(int n)
+{
+    int const mode = autoAimOverrides[n];
+    return settings.allowAutoAimOverride && mode >= 0 ? mode : settings.autoAim;
+}
+void sendAutoAimOverride()
+{
+    send(-1, AutoAimOverride, {static_cast<uint8_t>(clientAutoAimOverride)});
+}
 bool finiteLives() { return active() && coop() && settings.lifeLimit > 0; }
 bool usable(int n)
 {
@@ -63,6 +76,7 @@ bool usable(int n)
 void put16(std::vector<uint8_t>& out, unsigned n) { out.push_back(n); out.push_back(n >> 8); }
 void put32(std::vector<uint8_t>& out, uint32_t n) { for (int i=0;i<4;++i) out.push_back(n >> (i*8)); }
 uint32_t get32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24; }
+uint32_t timeLimitTicks() { return uint32_t(settings.timeLimit) * 60u * TickRate; }
 void announce(const char* text)
 {
     initprintf("NET rules: %s\n", text);
@@ -80,12 +94,21 @@ std::vector<uint8_t> encodeState()
     out.push_back(settings.keys); out.push_back(canHolster()); out.push_back(canChase());
     out.push_back(finiteLives() ? settings.lifeLimit : 0);
     out.push_back(ending); out.push_back(watching);
-    put32(out, ending && finishAt > rnet::tick() ? finishAt-rnet::tick() : 0);
+    uint32_t const now = rnet::tick();
+    uint32_t clock = 0;
+    if (ending)
+        clock = finishAt > now ? finishAt - now : 0;
+    else if (settings.timeLimit && (server() || startedAtMap == mapSerial()))
+        // The intermission field was unused during play. Zero still means an
+        // older peer or recording supplied no round start tick.
+        clock = startedAt + 1;
+    put32(out, clock);
     for (int i=0;i<MAXPLAYERS;++i)
     {
         out.push_back(life[i].remaining); out.push_back(life[i].state);
         out.push_back(giveUpProgress(i));
     }
+    out.push_back(settings.allowAutoAimOverride);
     return out;
 }
 void state(int target = -1)
@@ -273,6 +296,17 @@ bool teams() { return settings.mode == 2; }
 bool intermission() { return active() && ending; }
 bool frozen() { return active() && (ending || watching); }
 unsigned remainingSeconds() { return ending && finishAt>rnet::tick() ? (finishAt-rnet::tick()+TickRate-1)/TickRate : 0; }
+int matchSecondsRemaining()
+{
+    if (!settings.timeLimit || intermission()) return -1;
+
+    // Older servers and demos carry the level's simulation clock in snapshots.
+    uint32_t const elapsed = server() || startedAtMap == mapSerial() ? rnet::tick() - startedAt
+        : uint32_t(std::max(0, int32_t(lockclock))) / TICSPERFRAME;
+    uint32_t const limit = timeLimitTicks();
+    return elapsed < limit ? int((limit - elapsed + TickRate - 1) / TickRate) : 0;
+}
+int scoreLimit() { return coop() ? 0 : settings.fragLimit; }
 int lives(int n) { return finiteLives() && validPlayer(n) ? life[n].remaining : -1; }
 int32_t score(int n) { return validPlayer(n) ? scores[n].total : 0; }
 std::vector<uint8_t> demoState() { return encodeState(); }
@@ -281,6 +315,26 @@ bool spectating(int n) { return finiteLives() && validPlayer(n) && life[n].state
 unsigned giveUpProgress(int n) { return validPlayer(n) ? std::min(100u,life[n].hold*100u/(3u*TickRate)) : 0; }
 bool canHolster() { return !active() || coop() || teams() || (!dedicated() && !client() && !playback()) || settings.holster; }
 bool canChase() { return !active() || coop() || teams() || (!dedicated() && !client() && !playback()) || settings.chase; }
+bool canOverrideAutoAim() { return client() && inGame() && settings.allowAutoAimOverride; }
+int localAutoAim()
+{
+    if (!active()) return ud.config.AutoAim;
+    if (server()) return settings.autoAim;
+    int const n = localPlayer();
+    return inGame() && validPlayer(n) ? g_player[n].ps->auto_aim : settings.autoAim;
+}
+int localAutoAimOverride() { return clientAutoAimOverride; }
+bool setLocalAutoAimOverride(int mode)
+{
+    if (!canOverrideAutoAim() || mode < -1 || mode > 3) return false;
+    clientAutoAimOverride = mode;
+    sendAutoAimOverride();
+    return true;
+}
+void restoreLocalAutoAimOverride()
+{
+    if (client() && settings.allowAutoAimOverride) sendAutoAimOverride();
+}
 bool keepKeys() { return active() && coop() && settings.keys; }
 const std::vector<std::string>& rotation() { return maps; }
 
@@ -316,7 +370,8 @@ void setHostSettings(const HostSettings& host)
     settings.fragLimit = clamp(host.fragLimit, 0, 65535);
     settings.timeLimit = clamp(host.timeLimit, 0, 10080);
     settings.difficulty = clamp(host.difficulty, 0, 4);
-    settings.autoAim = host.autoAim != 0;
+    settings.autoAim = clamp(host.autoAim, 0, 2);
+    settings.allowAutoAimOverride = host.allowAutoAimOverride != 0;
     settings.weaponStay = clamp(host.weaponStay, 0, 3);
     settings.items = clamp(host.items, 0, 2);
     settings.monsters = host.monsters < 0 ? (coop() ? 1 : 0) : clamp(host.monsters, 0, 2);
@@ -353,10 +408,19 @@ void applySettings()
     ud.respawn_items=ud.m_respawn_items=(settings.items || settings.weaponStay >= 2);
     ud.respawn_inventory=ud.m_respawn_inventory=(settings.inventory || settings.items);
     ud.marker=ud.m_marker=settings.items == 2 || settings.weaponStay == 3;
-    for (int i=0;i<MAXPLAYERS;++i)
-        if (validPlayer(i)) { g_player[i].ps->auto_aim=settings.autoAim; if (!canChase()) g_player[i].ps->over_shoulder_on=0; }
+    for (int i = 0; i < MAXPLAYERS; ++i)
+        if (validPlayer(i))
+        {
+            if (server()) g_player[i].ps->auto_aim = serverAutoAim(i);
+            else if (!playback() && !settings.allowAutoAimOverride) g_player[i].ps->auto_aim = settings.autoAim;
+            if (!canChase()) g_player[i].ps->over_shoulder_on = 0;
+        }
 }
-void startup() { applySettings(); }
+void startup()
+{
+    autoAimOverrides.fill(-1);
+    applySettings();
+}
 void mapChanging(bool restart)
 {
     for (int n=0;n<MAXPLAYERS;++n)
@@ -386,6 +450,10 @@ void shutdown()
         ud.marker=originalOptions[14]; ud.m_marker=originalOptions[15];
     }
     flagsSaved=false; ending=watching=pendingCinema=levelExit=introPending=false; departed.clear();
+    startedAtMap = 0;
+    autoAimOverrides.fill(-1);
+    clientAutoAimOverride = -1;
+    settings.autoAim = settings.allowAutoAimOverride = 0;
     scores.fill(Score());
     for (auto& saved:carried) saved.pending=false;
 }
@@ -422,6 +490,7 @@ void playerJoined(int n)
 void playerLeft(int n)
 {
     if (!server() || !validPlayer(n)) return;
+    autoAimOverrides[n] = -1;
     if (finiteLives() && !identities[n].empty()) departed[identities[n]]=life[n];
     identities[n].clear();
     carried[n].pending=false;
@@ -521,7 +590,7 @@ void tick()
     for (int n=0;n<MAXPLAYERS;++n) if (connected(n) && validPlayer(n))
         updateScore(scores[n],g_player[n].ps->frag,g_player[n].ps->fraggedself);
     for (int n=0;n<MAXPLAYERS;++n) restoreInventory(n);
-    for (int n=0;n<MAXPLAYERS;++n) if (validPlayer(n)) g_player[n].ps->auto_aim=settings.autoAim;
+    for (int n=0;n<MAXPLAYERS;++n) if (validPlayer(n)) g_player[n].ps->auto_aim=serverAutoAim(n);
     if (ending)
     {
         if (rnet::tick()>=finishAt) { ending=false; if (restartAfter) queueMap(mapName(),true); else nextMap(); }
@@ -576,7 +645,7 @@ void tick()
         if (any && allOut) { beginIntermission(true); return; }
         if (changed || rnet::tick()-lastStateTick>=TickRate/3) state();
     }
-    if (settings.timeLimit && rnet::tick()-startedAt>=uint32_t(settings.timeLimit)*60u*TickRate) { beginIntermission(); return; }
+    if (settings.timeLimit && rnet::tick()-startedAt>=timeLimitTicks()) { beginIntermission(); return; }
     if (!coop() && settings.fragLimit)
     {
         int64_t teamScores[2]={0,0};
@@ -624,6 +693,15 @@ bool message(int player,uint8_t type,const uint8_t* data,size_t size)
     if (type<RulesFirst || type>=PresenceFirst) return false;
     if (server())
     {
+        if (type == AutoAimOverride && size == 1 && settings.allowAutoAimOverride && playing(player) && validPlayer(player))
+        {
+            uint8_t const mode = data[0];
+            if (mode <= 3 || mode == UINT8_MAX)
+            {
+                autoAimOverrides[player] = mode == UINT8_MAX ? -1 : mode;
+                g_player[player].ps->auto_aim = serverAutoAim(player);
+            }
+        }
         if (type==CinematicDone && size==4 && validPlayer(player) && watching && get32(data)==cinemaSerial)
         {
             cinemaPending[player]=false;
@@ -634,15 +712,30 @@ bool message(int player,uint8_t type,const uint8_t* data,size_t size)
     }
     if (type==State)
     {
-        if (size!=26u+3u*MAXPLAYERS || get32(data)!=mapSerial()) return true;
-        if (data[4]>2 || data[5]>1 || data[10]>4 || data[11]>1 || data[12]>3 || data[13]>2
+        bool const legacy = playback() && size == LegacyStateBytes;
+        if ((!legacy && size != LegacyStateBytes + 1) || get32(data) != mapSerial()) return true;
+        if (data[4]>2 || data[5]>1 || data[10]>4 || data[11]>2 || data[12]>3 || data[13]>2
             || data[14]>2 || data[15]>1 || data[16]>1 || data[17]>1 || data[18]>1 || data[20]>1 || data[21]>1) return true;
+        int const allowOverride = legacy ? 0 : data[LegacyStateBytes];
+        if (allowOverride > 1) return true;
         for (int i=0;i<MAXPLAYERS;++i) if (data[27+3*i]>Out || data[28+3*i]>100) return true;
         settings.mode=data[4]; settings.friendlyFire=data[5];
         settings.fragLimit=data[6]|unsigned(data[7])<<8; settings.timeLimit=data[8]|unsigned(data[9])<<8;
         settings.difficulty=data[10]; settings.autoAim=data[11]; settings.weaponStay=data[12]; settings.items=data[13];
+        settings.allowAutoAimOverride = allowOverride;
+        if (!allowOverride) clientAutoAimOverride = -1;
         settings.monsters=data[14]; settings.inventory=data[15]; settings.keys=data[16]; settings.holster=data[17]; settings.chase=data[18];
-        settings.lifeLimit=data[19]; ending=data[20]!=0; watching=data[21]!=0; finishAt=rnet::tick()+get32(data+22);
+        settings.lifeLimit=data[19]; ending=data[20]!=0; watching=data[21]!=0;
+        uint32_t const clock = get32(data+22);
+        if (ending)
+            finishAt = rnet::tick() + clock;
+        else if (clock)
+        {
+            startedAt = clock - 1;
+            startedAtMap = mapSerial();
+        }
+        else
+            startedAtMap = 0;
         for (int i=0;i<MAXPLAYERS;++i)
         {
             const uint8_t* p=data+26+3*i;
@@ -654,7 +747,10 @@ bool message(int player,uint8_t type,const uint8_t* data,size_t size)
     {
         cinemaSerial=get32(data); cinematicVolume=data[4]; cinematicEog=data[5]; cinematicLevel=data[6];
         if (cinematicVolume>=MAXVOLUMES || cinematicLevel>=MAXLEVELS) return true;
-        watching=pendingCinema=true;
+        watching=true;
+        // Interactive playback keeps the timeline available while traversing
+        // recorded transitions. Console playback still shows the cutscene.
+        pendingCinema=!demoPlayback().active;
     }
     return true;
 }
@@ -668,12 +764,13 @@ bool parseArgument(int argc,const char* const* argv,int& index)
     { settings.difficulty=std::min(4,int(name[1]-'0')); return false; }
     bool mode=!Bstrcasecmp(name,"gametype"), rotationOption=!Bstrcasecmp(name,"maprotation") || !Bstrcasecmp(name,"maplist");
     bool weaponMode=!Bstrcasecmp(name,"weaponsstay"), itemMode=!Bstrcasecmp(name,"itemsstay"), monsterMode=!Bstrcasecmp(name,"monsters");
+    bool const aimMode = !Bstrcasecmp(name, "autoaim");
     int* value=nullptr; bool toggle=false; int hi=65535;
     if (!Bstrcasecmp(name,"friendlyfire")) { value=&settings.friendlyFire; toggle=true; }
     else if (!Bstrcasecmp(name,"fraglimit") || !Bstrcasecmp(name,"scorelimit")) value=&settings.fragLimit;
     else if (!Bstrcasecmp(name,"timelimit")) { value=&settings.timeLimit; hi=10080; }
     else if (!Bstrcasecmp(name,"difficulty") || !Bstrcasecmp(name,"s")) { value=&settings.difficulty; hi=4; }
-    else if (!Bstrcasecmp(name,"autoaim")) { value=&settings.autoAim; toggle=true; }
+    else if (!Bstrcasecmp(name,"autoaimoverride")) { value=&settings.allowAutoAimOverride; toggle=true; }
     else if (!Bstrcasecmp(name,"weaponstay")) { value=&settings.weaponStay; toggle=true; }
     else if (!Bstrcasecmp(name,"respawnitems") || !Bstrcasecmp(name,"itemrespawn")) { value=&settings.items; toggle=true; }
     else if (!Bstrcasecmp(name,"respawnmonsters") || !Bstrcasecmp(name,"monsterrespawn")) { value=&settings.monsters; toggle=true; }
@@ -683,7 +780,7 @@ bool parseArgument(int argc,const char* const* argv,int& index)
     else if (!Bstrcasecmp(name,"holsterweapon")) { value=&settings.holster; toggle=true; }
     else if (!Bstrcasecmp(name,"chaseview")) { value=&settings.chase; toggle=true; }
     else if (!Bstrcasecmp(name,"lives")) { value=&settings.lifeLimit; hi=255; }
-    if (!value && !mode && !rotationOption && !weaponMode && !itemMode && !monsterMode) return false;
+    if (!value && !mode && !rotationOption && !weaponMode && !itemMode && !monsterMode && !aimMode) return false;
     if (index+1>=argc) { initprintf("Missing value for -%s\n",name); return true; }
     const char* arg=argv[++index]; bool good=true;
     if (mode)
@@ -754,7 +851,14 @@ bool parseArgument(int argc,const char* const* argv,int& index)
         else good=false;
         if (good) monstersSet=true;
     }
+    else if (aimMode)
+    {
+        if (!Bstrcasecmp(arg, "hitscan")) settings.autoAim = 2;
+        else good = boolean(arg, settings.autoAim);
+    }
     else good=toggle?boolean(arg,*value):integer(arg,0,hi,*value);
+    if (good && value == &settings.allowAutoAimOverride && !settings.allowAutoAimOverride)
+        autoAimOverrides.fill(-1);
     if (good && !Bstrcasecmp(name,"losekeys")) settings.keys=!settings.keys;
     if (good && (!Bstrcasecmp(name,"difficulty") || !Bstrcasecmp(name,"s")))
         ud.m_player_skill=ud.player_skill=settings.difficulty;
@@ -767,13 +871,14 @@ void status()
 {
     unsigned viewers=0;
     for (int n=0;n<MAXPLAYERS;++n) viewers+=watching && connected(n) && cinemaPending[n];
-    OSD_Printf("NET rules gametype=%s friendly_fire=%d scorelimit=%d timelimit=%d difficulty=%d autoaim=%d weapon_mode=%d item_mode=%d monster_mode=%d keepkeys=%d holster_weapon=%d chase_view=%d\n",
+    OSD_Printf("NET rules gametype=%s friendly_fire=%d scorelimit=%d timelimit=%d difficulty=%d autoaim=%d autoaim_override=%d weapon_mode=%d item_mode=%d monster_mode=%d keepkeys=%d holster_weapon=%d chase_view=%d\n",
         coop()?"coop":teams()?"teams":"deathmatch",settings.friendlyFire,settings.fragLimit,settings.timeLimit,settings.difficulty,
-        settings.autoAim,settings.weaponStay,settings.items,settings.monsters,settings.keys,canHolster(),canChase());
+        settings.autoAim,settings.allowAutoAimOverride,settings.weaponStay,settings.items,settings.monsters,settings.keys,canHolster(),canChase());
     OSD_Printf("NET intermission active=%d remaining_seconds=%u cinematic=%d level_ticks=%d viewers=%u\n",intermission(),remainingSeconds(),watching,
         validPlayer(connecthead)?g_player[connecthead].ps->player_par:0,viewers);
     for (int n=0;n<MAXPLAYERS;++n) if (connected(n))
     {
+        if (playing(n) && validPlayer(n)) OSD_Printf("NET autoaim player=%d mode=%u\n", n, unsigned(g_player[n].ps->auto_aim));
         OSD_Printf("NET lives player=%d remaining=%d down=%d out=%d giveup=%u\n",n,lives(n),downed(n),spectating(n),giveUpProgress(n));
         if (server() && validPlayer(n)) OSD_Printf("NET score player=%d total=%d native_frags=%u native_penalties=%u\n",
             n,score(n),unsigned(g_player[n].ps->frag),unsigned(g_player[n].ps->fraggedself));

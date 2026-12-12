@@ -803,6 +803,7 @@ blood_game_objs := \
 	credits.cpp \
 	db.cpp \
 	demo.cpp \
+	demoplayer.cpp \
 	discord_presence.cpp \
 	discord_rpc.cpp \
 	dude.cpp \
@@ -976,6 +977,7 @@ rr_game_objs := \
     common.cpp \
     config.cpp \
     demo.cpp \
+    demoplayer.cpp \
     input.cpp \
     menus.cpp \
     namesdyn.cpp \
